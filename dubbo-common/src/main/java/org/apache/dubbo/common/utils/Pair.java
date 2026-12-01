@@ -58,7 +58,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Comparable<Pair<L, R>>
         }
         Map<L, R> map = CollectionUtils.newLinkedHashMap(pairs.size());
         for (Pair<L, R> pair : pairs) {
-            map.put(pair.getLeft(), pair.getRight());
+            if (pair != null) {
+                map.put(pair.getLeft(), pair.getRight());
+            }
         }
         return map;
     }
