@@ -41,8 +41,14 @@ public class DefaultPage<T> implements Page<T>, Serializable {
     private final boolean hasNext;
 
     public DefaultPage(int requestOffset, int pageSize, List<T> data, int totalSize) {
+        if (requestOffset < 0) {
+            throw new IllegalArgumentException("requestOffset must be non-negative: " + requestOffset);
+        }
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive: " + pageSize);
+        }
+        if (totalSize < 0) {
+            throw new IllegalArgumentException("totalSize must be non-negative: " + totalSize);
         }
         this.requestOffset = requestOffset;
         this.pageSize = pageSize;
@@ -50,7 +56,7 @@ public class DefaultPage<T> implements Page<T>, Serializable {
         this.totalSize = totalSize;
         int remain = totalSize % pageSize;
         this.totalPages = remain > 0 ? (totalSize / pageSize) + 1 : totalSize / pageSize;
-        this.hasNext = totalSize - requestOffset - pageSize > 0;
+        this.hasNext = (long) totalSize - (long) requestOffset - (long) pageSize > 0;
     }
 
     @Override
