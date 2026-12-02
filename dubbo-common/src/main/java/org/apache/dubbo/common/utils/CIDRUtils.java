@@ -44,6 +44,9 @@ public class CIDRUtils {
 
 
     public CIDRUtils(String cidr) throws UnknownHostException {
+        if (cidr == null || cidr.trim().isEmpty()) {
+            throw new IllegalArgumentException("not an valid CIDR format!");
+        }
 
         this.cidr = cidr;
 
@@ -55,6 +58,12 @@ public class CIDRUtils {
 
             inetAddress = InetAddress.getByName(addressPart);
             prefixLength = Integer.parseInt(networkPart);
+
+            int maxPrefixLength = inetAddress.getAddress().length * 8;
+            if (prefixLength < 0 || prefixLength > maxPrefixLength) {
+                throw new IllegalArgumentException(
+                        "prefixLength must be between 0 and " + maxPrefixLength + ", got: " + prefixLength);
+            }
 
             calculate();
         } else {
