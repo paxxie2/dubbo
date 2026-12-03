@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.cluster.support.budget;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -65,8 +66,9 @@ public final class MethodRetryBudgetSnapshot {
         this.totalRetriesSuppressed = totalRetriesSuppressed;
         this.totalBizExceptions = totalBizExceptions;
         this.totalTimedOutUnknownOutcome = totalTimedOutUnknownOutcome;
-        this.recentDecisions =
-                recentDecisions == null ? Collections.emptyList() : Collections.unmodifiableList(recentDecisions);
+        this.recentDecisions = recentDecisions == null
+                ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(recentDecisions));
     }
 
     public String getServiceKey() {

@@ -16,6 +16,11 @@
  */
 package org.apache.dubbo.config;
 
+import org.apache.dubbo.rpc.Filter;
+import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.Invoker;
+import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
@@ -55,6 +60,29 @@ public final class RealBudgetProviderMain {
         }
     }
 
+    private static final AtomicReference<BenchProviderImpl> ACTIVE_IMPL = new AtomicReference<>();
+
+    public static final class ExplicitFailFilter implements Filter {
+        @Override
+        public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
+            BenchProviderImpl impl = ACTIVE_IMPL.get();
+            if (impl != null
+                    && "slowMethod".equals(invocation.getMethodName())
+                    && "MIXED_FAULT_TIMEOUT".equals(impl.getSlowMode())) {
+                Object[] args = invocation.getArguments();
+                if (args != null && args.length > 0 && args[0] instanceof String) {
+                    String reqId = (String) args[0];
+                    if (reqId.contains("-fail-")) {
+                        impl.recordSlowReceipt(reqId);
+                        throw new RpcException(
+                                RpcException.NETWORK_EXCEPTION, "explicit-fail:" + impl.getProviderId() + ":" + reqId);
+                    }
+                }
+            }
+            return invoker.invoke(invocation);
+        }
+    }
+
     private static final class BenchProviderImpl implements BudgetBenchService {
         private final String providerId;
         private final AtomicReference<String> slowMode = new AtomicReference<>("HEALTHY");
@@ -69,12 +97,16 @@ public final class RealBudgetProviderMain {
 
         @Override
         public String slowMethod(String requestId) throws BizDemoException {
-            slowReceivedById
-                    .computeIfAbsent(requestId, k -> new AtomicInteger())
-                    .incrementAndGet();
+            recordSlowReceipt(requestId);
             String mode = slowMode.get();
             if ("BIZ_ERROR".equals(mode)) {
                 throw new BizDemoException("biz-error:" + providerId + ":" + requestId);
+            }
+            if ("BIZ_RPC_ERROR".equals(mode)) {
+                throw new RpcException(
+                        RpcException.BIZ_EXCEPTION,
+                        "biz-rpc:" + providerId + ":" + requestId,
+                        new IllegalStateException("biz-cause:" + requestId));
             }
             if ("FAULT_SLOW".equals(mode)) {
                 sleepSilently(140L);
@@ -108,6 +140,20 @@ public final class RealBudgetProviderMain {
                 return providerId + ":healthy-late:" + requestId;
             }
             return providerId + ":healthy:" + requestId;
+        }
+
+        void recordSlowReceipt(String requestId) {
+            slowReceivedById
+                    .computeIfAbsent(requestId, k -> new AtomicInteger())
+                    .incrementAndGet();
+        }
+
+        String getProviderId() {
+            return providerId;
+        }
+
+        String getSlowMode() {
+            return slowMode.get();
         }
 
         void setSlowMode(String mode) {
@@ -149,14 +195,22 @@ public final class RealBudgetProviderMain {
 
         ProtocolConfig protocol = new ProtocolConfig("dubbo", dubboPort);
         protocol.setThreads(300);
+        protocol.setSerialization("hessian2");
+        protocol.setPreferSerialization("hessian2");
         RegistryConfig registry = new RegistryConfig(RegistryConfig.NO_AVAILABLE);
 
         BenchProviderImpl impl = new BenchProviderImpl(providerId);
+        ACTIVE_IMPL.set(impl);
+        appModel.getDefaultModule()
+                .getExtensionDirector()
+                .getExtensionLoader(Filter.class)
+                .addExtension("explicitFailInject", ExplicitFailFilter.class);
         ServiceConfig<BudgetBenchService> service = new ServiceConfig<>();
         service.setScopeModel(appModel.getDefaultModule());
         service.setRegistry(registry);
         service.setProtocol(protocol);
         service.setInterface(BudgetBenchService.class);
+        service.setFilter("explicitFailInject");
         service.setRef(impl);
         service.export();
 

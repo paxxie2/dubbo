@@ -41,8 +41,6 @@ public class RetryBudgetManager {
     private static final Logger logger = LoggerFactory.getLogger(RetryBudgetManager.class);
 
     private final ConcurrentHashMap<String, MethodRetryBudget> budgets = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, RetryBudgetRule> dynamicRules = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, URL> lastConsumerUrls = new ConcurrentHashMap<>();
     private final List<Consumer<RetryBudgetDecision>> decisionListeners = new CopyOnWriteArrayList<>();
 
     public static RetryBudgetManager get(ApplicationModel applicationModel) {
@@ -66,16 +64,14 @@ public class RetryBudgetManager {
     }
 
     /**
-     * Online rule override for a specific service method. Takes effect immediately on subsequent calls.
+     * Online rule override for a specific service method. Rule publication and window update
+     * execute atomically under the per-method lock.
      */
     public void setRule(String serviceKey, String methodName, RetryBudgetRule rule) {
         String key = buildKey(serviceKey, methodName);
         RetryBudgetRule resolved = rule == null ? RetryBudgetRule.disabled() : rule;
-        dynamicRules.put(key, resolved);
-        MethodRetryBudget budget = budgets.get(key);
-        if (budget != null) {
-            budget.updateRule(resolved);
-        }
+        MethodRetryBudget budget = getOrCreateBudget(key, serviceKey, methodName);
+        budget.setDynamicRule(resolved);
     }
 
     /**
@@ -84,16 +80,9 @@ public class RetryBudgetManager {
      * existing window occupancy is preserved without replenishing quota.
      */
     public void removeRule(String serviceKey, String methodName) {
-        String key = buildKey(serviceKey, methodName);
-        RetryBudgetRule removed = dynamicRules.remove(key);
-        if (removed == null) {
-            return;
-        }
-        MethodRetryBudget budget = budgets.get(key);
+        MethodRetryBudget budget = budgets.get(buildKey(serviceKey, methodName));
         if (budget != null) {
-            URL lastUrl = lastConsumerUrls.get(key);
-            RetryBudgetRule fallbackRule = RetryBudgetRule.fromUrl(lastUrl, methodName);
-            budget.updateRule(fallbackRule);
+            budget.removeDynamicRule();
         }
     }
 
@@ -102,9 +91,12 @@ public class RetryBudgetManager {
      * Precedence: online dynamic override > effective consumer URL method parameters > disabled.
      */
     public RetryBudgetRule resolveRule(URL consumerUrl, String serviceKey, String methodName) {
-        RetryBudgetRule override = dynamicRules.get(buildKey(serviceKey, methodName));
-        if (override != null) {
-            return override;
+        MethodRetryBudget budget = budgets.get(buildKey(serviceKey, methodName));
+        if (budget != null) {
+            RetryBudgetRule override = budget.getDynamicRule();
+            if (override != null) {
+                return override;
+            }
         }
         return RetryBudgetRule.fromUrl(consumerUrl, methodName);
     }
@@ -115,10 +107,19 @@ public class RetryBudgetManager {
      */
     public void recordFirstAttempt(
             Supplier<URL> consumerUrlSupplier, String serviceKey, String methodName, String requestId) {
+        recordFirstAttempt(null, consumerUrlSupplier, serviceKey, methodName, requestId);
+    }
+
+    public void recordFirstAttempt(
+            Object callerKey,
+            Supplier<URL> consumerUrlSupplier,
+            String serviceKey,
+            String methodName,
+            String requestId) {
         String key = buildKey(serviceKey, methodName);
         MethodRetryBudget budget = getOrCreateBudget(key, serviceKey, methodName);
-        RetryBudgetDecision decision = budget.recordFirstAttempt(
-                () -> resolveAndRememberUrl(key, consumerUrlSupplier, serviceKey, methodName), requestId);
+        RetryBudgetDecision decision =
+                budget.recordFirstAttempt(callerKey, () -> resolveUrlRule(consumerUrlSupplier, methodName), requestId);
         notifyListeners(decision);
     }
 
@@ -132,10 +133,23 @@ public class RetryBudgetManager {
             String requestId,
             int attemptIndex,
             RpcException lastException) {
+        return tryAcquireRetry(
+                null, consumerUrlSupplier, serviceKey, methodName, requestId, attemptIndex, lastException);
+    }
+
+    public RetryBudgetDecision tryAcquireRetry(
+            Object callerKey,
+            Supplier<URL> consumerUrlSupplier,
+            String serviceKey,
+            String methodName,
+            String requestId,
+            int attemptIndex,
+            RpcException lastException) {
         String key = buildKey(serviceKey, methodName);
         MethodRetryBudget budget = getOrCreateBudget(key, serviceKey, methodName);
         RetryBudgetDecision decision = budget.tryAcquireRetry(
-                () -> resolveAndRememberUrl(key, consumerUrlSupplier, serviceKey, methodName),
+                callerKey,
+                () -> resolveUrlRule(consumerUrlSupplier, methodName),
                 requestId,
                 attemptIndex,
                 lastException);
@@ -187,18 +201,12 @@ public class RetryBudgetManager {
 
     public void clear() {
         budgets.clear();
-        dynamicRules.clear();
-        lastConsumerUrls.clear();
         decisionListeners.clear();
     }
 
-    private RetryBudgetRule resolveAndRememberUrl(
-            String key, Supplier<URL> consumerUrlSupplier, String serviceKey, String methodName) {
+    private RetryBudgetRule resolveUrlRule(Supplier<URL> consumerUrlSupplier, String methodName) {
         URL url = consumerUrlSupplier != null ? consumerUrlSupplier.get() : null;
-        if (url != null) {
-            lastConsumerUrls.put(key, url);
-        }
-        return resolveRule(url, serviceKey, methodName);
+        return RetryBudgetRule.fromUrl(url, methodName);
     }
 
     private MethodRetryBudget getOrCreateBudget(String key, String serviceKey, String methodName) {

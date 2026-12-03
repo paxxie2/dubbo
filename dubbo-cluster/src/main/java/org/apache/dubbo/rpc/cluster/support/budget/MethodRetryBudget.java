@@ -21,6 +21,7 @@ import org.apache.dubbo.rpc.RpcException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -32,11 +33,14 @@ import java.util.function.Supplier;
 public final class MethodRetryBudget {
 
     private static final int MAX_RECENT_DECISIONS = 256;
+    private static final Object DEFAULT_CALLER_KEY = new Object();
 
     private final String serviceKey;
     private final String methodName;
     private final Object lock = new Object();
 
+    private volatile RetryBudgetRule dynamicRule;
+    private final WeakHashMap<Object, RetryBudgetRule> callerUrlRules = new WeakHashMap<>();
     private RetryBudgetRule activeRule;
     private long currentWindowId;
     private long currentWindowFirstAttempts;
@@ -58,6 +62,34 @@ public final class MethodRetryBudget {
     }
 
     /**
+     * Atomically publish an online dynamic rule override and update active window state under the per-method lock.
+     */
+    public void setDynamicRule(RetryBudgetRule newRule) {
+        RetryBudgetRule resolved = newRule == null ? RetryBudgetRule.disabled() : newRule;
+        synchronized (lock) {
+            this.dynamicRule = resolved;
+            applyRuleLocked(resolveEffectiveRuleLocked());
+        }
+    }
+
+    /**
+     * Atomically remove an online dynamic rule override and fall back to the combined caller URL rules.
+     */
+    public void removeDynamicRule() {
+        synchronized (lock) {
+            if (this.dynamicRule == null) {
+                return;
+            }
+            this.dynamicRule = null;
+            applyRuleLocked(resolveEffectiveRuleLocked());
+        }
+    }
+
+    public RetryBudgetRule getDynamicRule() {
+        return dynamicRule;
+    }
+
+    /**
      * Apply an online rule update immediately. Resets current window occupancy cleanly
      * only when the effective rule actually changes.
      */
@@ -72,11 +104,22 @@ public final class MethodRetryBudget {
      * Record a first attempt (attempt 0). First attempts are never blocked by retry budget.
      * Rule resolution happens atomically inside the lock.
      */
-    public RetryBudgetDecision recordFirstAttempt(Supplier<RetryBudgetRule> ruleSupplier, String requestId) {
+    public RetryBudgetDecision recordFirstAttempt(Supplier<RetryBudgetRule> urlRuleSupplier, String requestId) {
+        return recordFirstAttempt(DEFAULT_CALLER_KEY, urlRuleSupplier, requestId);
+    }
+
+    /**
+     * Record a first attempt (attempt 0) for a specific caller reference identity.
+     */
+    public RetryBudgetDecision recordFirstAttempt(
+            Object callerKey, Supplier<RetryBudgetRule> urlRuleSupplier, String requestId) {
+        Object key = callerKey != null ? callerKey : DEFAULT_CALLER_KEY;
         long now = System.currentTimeMillis();
         synchronized (lock) {
-            RetryBudgetRule resolved = resolveRuleLocked(ruleSupplier);
-            applyRuleLocked(resolved);
+            if (urlRuleSupplier != null) {
+                callerUrlRules.put(key, resolveRuleLocked(urlRuleSupplier));
+            }
+            applyRuleLocked(resolveEffectiveRuleLocked());
             totalFirstAttempts++;
             if (!activeRule.isEnabled()) {
                 return new RetryBudgetDecision(
@@ -127,14 +170,29 @@ public final class MethodRetryBudget {
      * Rule resolution happens atomically inside the lock.
      */
     public RetryBudgetDecision tryAcquireRetry(
-            Supplier<RetryBudgetRule> ruleSupplier, String requestId, int attemptIndex, RpcException lastException) {
+            Supplier<RetryBudgetRule> urlRuleSupplier, String requestId, int attemptIndex, RpcException lastException) {
+        return tryAcquireRetry(DEFAULT_CALLER_KEY, urlRuleSupplier, requestId, attemptIndex, lastException);
+    }
+
+    /**
+     * Evaluate and atomically consume a retry slot for a specific caller reference identity.
+     */
+    public RetryBudgetDecision tryAcquireRetry(
+            Object callerKey,
+            Supplier<RetryBudgetRule> urlRuleSupplier,
+            String requestId,
+            int attemptIndex,
+            RpcException lastException) {
+        Object key = callerKey != null ? callerKey : DEFAULT_CALLER_KEY;
         int exCode = lastException != null ? lastException.getCode() : -1;
         boolean timedOut = lastException != null && lastException.isTimeout();
         long now = System.currentTimeMillis();
 
         synchronized (lock) {
-            RetryBudgetRule resolved = resolveRuleLocked(ruleSupplier);
-            applyRuleLocked(resolved);
+            if (urlRuleSupplier != null) {
+                callerUrlRules.put(key, resolveRuleLocked(urlRuleSupplier));
+            }
+            applyRuleLocked(resolveEffectiveRuleLocked());
             if (!activeRule.isEnabled()) {
                 totalRetriesAllowed++;
                 RetryBudgetDecision decision = new RetryBudgetDecision(
@@ -292,6 +350,34 @@ public final class MethodRetryBudget {
     private RetryBudgetRule resolveRuleLocked(Supplier<RetryBudgetRule> ruleSupplier) {
         RetryBudgetRule resolved = ruleSupplier != null ? ruleSupplier.get() : null;
         return resolved == null ? RetryBudgetRule.disabled() : resolved;
+    }
+
+    private RetryBudgetRule resolveEffectiveRuleLocked() {
+        if (dynamicRule != null) {
+            return dynamicRule;
+        }
+        RetryBudgetRule strictest = null;
+        for (RetryBudgetRule candidate : callerUrlRules.values()) {
+            if (candidate == null || !candidate.isEnabled()) {
+                continue;
+            }
+            if (strictest == null || isStricter(candidate, strictest)) {
+                strictest = candidate;
+            }
+        }
+        return strictest != null ? strictest : RetryBudgetRule.disabled();
+    }
+
+    private static boolean isStricter(RetryBudgetRule a, RetryBudgetRule b) {
+        long lhs = (long) a.getMaxRetries() * b.getWindowSize();
+        long rhs = (long) b.getMaxRetries() * a.getWindowSize();
+        if (lhs != rhs) {
+            return lhs < rhs;
+        }
+        if (a.getMaxRetries() != b.getMaxRetries()) {
+            return a.getMaxRetries() < b.getMaxRetries();
+        }
+        return a.getWindowSize() < b.getWindowSize();
     }
 
     private void applyRuleLocked(RetryBudgetRule newRule) {

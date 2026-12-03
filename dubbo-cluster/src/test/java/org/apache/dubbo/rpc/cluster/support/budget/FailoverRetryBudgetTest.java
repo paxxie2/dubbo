@@ -788,6 +788,207 @@ class FailoverRetryBudgetTest {
         assertEquals(0L, snap.getTotalRetriesSuppressed());
     }
 
+    /**
+     * Regression: two references to the same service/method (one configured 1000->50, one unconfigured)
+     * must share the configured budget without the unconfigured reference disabling or resetting occupancy.
+     */
+    @Test
+    void testAlternatingConfiguredAndUnconfiguredReferencesShareBudgetWithoutReset() {
+        URL configuredUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=2&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=1000&slowMethod.retry.budget.max.retries=50");
+        URL unconfiguredUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=2&cluster.availablecheck=false");
+
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "p1 fail");
+                });
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "p2 fail");
+                });
+
+        FailoverClusterInvoker<DemoService> configuredRef =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(configuredUrl, Arrays.asList(p1, p2)));
+        FailoverClusterInvoker<DemoService> unconfiguredRef =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(unconfiguredUrl, Arrays.asList(p1, p2)));
+
+        for (int i = 0; i < 60; i++) {
+            final String reqId = "alt-" + i;
+            FailoverClusterInvoker<DemoService> target = (i % 2 == 0) ? configuredRef : unconfiguredRef;
+            assertThrows(RpcException.class, () -> target.invoke(newInvocation("slowMethod", reqId)));
+        }
+
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertNotNull(snap);
+        assertEquals(60L, snap.getTotalFirstAttempts());
+        assertEquals(50L, snap.getCurrentWindowRetriesUsed());
+        assertEquals(50L, snap.getTotalRetriesAllowed());
+        assertEquals(110, p1.getTotalReceived() + p2.getTotalReceived());
+    }
+
+    /**
+     * Regression: concurrent setRule calls must atomically publish the rule and update window state
+     * so an older setter cannot overwrite a newer setter's window with stale quota.
+     */
+    @Test
+    void testConcurrentSetRuleRemainsAtomicWithRetries() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                final int tid = t;
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < 200; i++) {
+                        int max = ((tid + i) % 2 == 0) ? 1 : 2;
+                        budgetManager.setRule(SERVICE_KEY, "slowMethod", RetryBudgetRule.of(1000, max));
+                    }
+                }));
+            }
+            for (int t = 0; t < 4; t++) {
+                final int tid = t;
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < 200; i++) {
+                        budgetManager.recordFirstAttempt(null, SERVICE_KEY, "slowMethod", "c-" + tid + "-" + i);
+                        budgetManager.tryAcquireRetry(
+                                null,
+                                SERVICE_KEY,
+                                "slowMethod",
+                                "c-" + tid + "-" + i,
+                                1,
+                                new RpcException(RpcException.NETWORK_EXCEPTION, "fail"));
+                        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+                        if (snap != null && snap.getActiveRule().isEnabled()) {
+                            assertTrue(
+                                    snap.getCurrentWindowRetriesUsed()
+                                            <= snap.getActiveRule().getMaxRetries(),
+                                    "Retries used must never exceed active rule maxRetries");
+                        }
+                    }
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(30, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        // Final deterministic check: transition to a fresh rule with maxRetries=1 and verify strictly 1 retry allowed
+        budgetManager.setRule(SERVICE_KEY, "slowMethod", RetryBudgetRule.of(1000, 3));
+        budgetManager.setRule(SERVICE_KEY, "slowMethod", RetryBudgetRule.of(1000, 1));
+        RetryBudgetDecision d1 = budgetManager.tryAcquireRetry(
+                null, SERVICE_KEY, "slowMethod", "final-1", 1, new RpcException(RpcException.NETWORK_EXCEPTION, "f"));
+        RetryBudgetDecision d2 = budgetManager.tryAcquireRetry(
+                null, SERVICE_KEY, "slowMethod", "final-2", 1, new RpcException(RpcException.NETWORK_EXCEPTION, "f"));
+        assertEquals(RetryBudgetDecision.Outcome.ALLOWED, d1.getOutcome());
+        assertEquals(RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED, d2.getOutcome());
+    }
+
+    /**
+     * Regression: if directory becomes empty after the first attempt fails, retry must NOT consume
+     * budget or emit an ALLOWED decision when no provider is invoked.
+     */
+    @Test
+    void testEmptyDirectoryBeforeRetryDoesNotConsumeQuotaOrEmitAllowed() {
+        URL url = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=2&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=1000&slowMethod.retry.budget.max.retries=50");
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "p1 failed");
+                });
+        AtomicInteger listCalls = new AtomicInteger();
+        StaticDirectory<DemoService> disappearingDirectory =
+                new StaticDirectory<DemoService>(url, Collections.singletonList(p1)) {
+                    @Override
+                    public List<Invoker<DemoService>> list(Invocation invocation) throws RpcException {
+                        if (listCalls.incrementAndGet() > 1) {
+                            return Collections.emptyList();
+                        }
+                        return super.list(invocation);
+                    }
+                };
+        FailoverClusterInvoker<DemoService> clusterInvoker = new FailoverClusterInvoker<>(disappearingDirectory);
+
+        List<RetryBudgetDecision> decisions = Collections.synchronizedList(new ArrayList<>());
+        budgetManager.addDecisionListener(decisions::add);
+
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "empty-dir-1")));
+
+        assertEquals(1, p1.getTotalReceived());
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertNotNull(snap);
+        assertEquals(1L, snap.getTotalFirstAttempts());
+        assertEquals(0L, snap.getCurrentWindowRetriesUsed());
+        assertEquals(0L, snap.getTotalRetriesAllowed());
+        assertTrue(
+                decisions.stream().noneMatch(d -> d.getOutcome() == RetryBudgetDecision.Outcome.ALLOWED),
+                "No ALLOWED retry decision may be emitted when directory is empty");
+    }
+
+    /**
+     * Regression: a Result containing RpcException(TIMEOUT_EXCEPTION) must be accounted as
+     * TIMEOUT_UNKNOWN_OUTCOME (not SKIPPED_BIZ_EXCEPTION) while preserving the returned Result.
+     */
+    @Test
+    void testResultWithTimeoutRpcExceptionRecordedAsTimeoutUnknownNotBiz() {
+        URL url = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=2&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=1000&slowMethod.retry.budget.max.retries=50");
+        RpcException timeoutEx = new RpcException(RpcException.TIMEOUT_EXCEPTION, "returned-timeout");
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    return AsyncRpcResult.newDefaultAsyncResult(timeoutEx, inv);
+                });
+        FailoverClusterInvoker<DemoService> clusterInvoker =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(url, Collections.singletonList(p1)));
+
+        List<RetryBudgetDecision> decisions = Collections.synchronizedList(new ArrayList<>());
+        budgetManager.addDecisionListener(decisions::add);
+
+        Result result = clusterInvoker.invoke(newInvocation("slowMethod", "res-timeout-1"));
+        assertNotNull(result);
+        assertTrue(result.hasException());
+        assertEquals(timeoutEx, result.getException());
+
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertNotNull(snap);
+        assertEquals(0L, snap.getTotalBizExceptions());
+        assertEquals(1L, snap.getTotalTimedOutUnknownOutcome());
+        assertTrue(decisions.stream()
+                .anyMatch(d -> d.getOutcome() == RetryBudgetDecision.Outcome.TIMEOUT_UNKNOWN_OUTCOME));
+        assertTrue(
+                decisions.stream().noneMatch(d -> d.getOutcome() == RetryBudgetDecision.Outcome.SKIPPED_BIZ_EXCEPTION));
+    }
+
+    /**
+     * Regression: MethodRetryBudgetSnapshot defensively copies its decision list so caller mutation cannot affect it.
+     */
+    @Test
+    void testSnapshotCopiesRecentDecisionsDefensively() {
+        List<RetryBudgetDecision> backing = new ArrayList<>();
+        backing.add(new RetryBudgetDecision(
+                SERVICE_KEY,
+                "slowMethod",
+                "snap-1",
+                1,
+                RetryBudgetDecision.Outcome.ALLOWED,
+                0L,
+                1L,
+                1L,
+                1000,
+                50,
+                RpcException.NETWORK_EXCEPTION,
+                false,
+                "allowed",
+                System.currentTimeMillis()));
+        MethodRetryBudgetSnapshot snapshot = new MethodRetryBudgetSnapshot(
+                SERVICE_KEY, "slowMethod", RetryBudgetRule.of(1000, 50), 0L, 1L, 1L, 0L, 1L, 1L, 0L, 0L, 0L, backing);
+        backing.clear();
+        assertEquals(1, snapshot.getRecentDecisions().size());
+    }
+
     private RunMetrics runWorkload(URL baseUrl, boolean enableBudget, int slowBatchSize, int healthyBatchSize)
             throws Exception {
         URL effectiveUrl = enableBudget
@@ -821,31 +1022,35 @@ class FailoverRetryBudgetTest {
 
         long startNanos = System.nanoTime();
         List<Future<?>> tasks = new ArrayList<>(slowBatchSize + healthyBatchSize);
-        for (int i = 0; i < slowBatchSize; i++) {
-            final String reqId = "slow-" + i;
-            tasks.add(pool.submit(() -> {
-                try {
-                    clusterInvoker.invoke(newInvocation("slowMethod", reqId));
-                } catch (RpcException e) {
-                    slowFail.incrementAndGet();
-                }
-            }));
-        }
-        for (int i = 0; i < healthyBatchSize; i++) {
-            final String reqId = "healthy-" + i;
-            tasks.add(pool.submit(() -> {
-                long t0 = System.nanoTime();
-                try {
-                    Result res = clusterInvoker.invoke(newInvocation("healthyMethod", reqId));
-                    if (res != null && res.getValue() != null) {
-                        healthySuccess.incrementAndGet();
+        int slowSubmitted = 0;
+        int healthySubmitted = 0;
+        while (slowSubmitted < slowBatchSize || healthySubmitted < healthyBatchSize) {
+            for (int k = 0; k < 2 && slowSubmitted < slowBatchSize; k++) {
+                final String reqId = "slow-" + slowSubmitted++;
+                tasks.add(pool.submit(() -> {
+                    try {
+                        clusterInvoker.invoke(newInvocation("slowMethod", reqId));
+                    } catch (RpcException e) {
+                        slowFail.incrementAndGet();
                     }
-                } catch (RpcException e) {
-                    healthyFail.incrementAndGet();
-                } finally {
-                    healthyLatencies.add(System.nanoTime() - t0);
-                }
-            }));
+                }));
+            }
+            if (healthySubmitted < healthyBatchSize) {
+                final String reqId = "healthy-" + healthySubmitted++;
+                final long submitNanos = System.nanoTime();
+                tasks.add(pool.submit(() -> {
+                    try {
+                        Result res = clusterInvoker.invoke(newInvocation("healthyMethod", reqId));
+                        if (res != null && res.getValue() != null) {
+                            healthySuccess.incrementAndGet();
+                        }
+                    } catch (RpcException e) {
+                        healthyFail.incrementAndGet();
+                    } finally {
+                        healthyLatencies.add(System.nanoTime() - submitNanos);
+                    }
+                }));
+            }
         }
         for (Future<?> t : tasks) {
             t.get(30, TimeUnit.SECONDS);

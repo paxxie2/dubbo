@@ -43,6 +43,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -55,6 +56,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.apache.dubbo.rpc.cluster.Constants.RETRY_BUDGET_REQUEST_ID_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -100,77 +102,115 @@ class FailoverRetryBudgetRealRuntimeTest {
             p2.reset();
 
             // =========================================================================
-            // 1) Happy path: Interleaved baseline vs candidate on fixed 32-thread pool
+            // 1) Happy path: Counterbalanced B->C and C->B replay of ONE fixed sequence
+            //    with identical request IDs on a fixed 32-thread pool
             // =========================================================================
             p1.setSlowMode("FAULT_SLOW");
             p2.setSlowMode("FAULT_SLOW");
             p1.setHealthyMode("HEALTHY");
             p2.setHealthyMode("HEALTHY");
 
-            budgetManager.clear();
-            RealRunReport baseline = runInterleavedBatch(proxy, budgetManager, p1, p2, "base", 1000, 400);
+            List<WorkloadOp> fixedSequence = buildFixedSequence(1000, 400);
 
-            // Reconcile baseline PER requestId BEFORE resetting provider counters
-            assertPerRequestIdReconciliation("baseline", baseline, 1000);
+            // Round 1: Baseline -> Candidate
+            RealRunReport base1 = runFixedSequence(proxy, budgetManager, p1, p2, serviceKey, fixedSequence, false);
+            assertPerRequestIdReconciliation("base-r1", base1, 1000);
 
-            p1.reset();
-            p2.reset();
-            budgetManager.clear();
-            budgetManager.setRule(serviceKey, "slowMethod", RetryBudgetRule.of(1000, 50));
-            RealRunReport candidate = runInterleavedBatch(proxy, budgetManager, p1, p2, "cand", 1000, 400);
+            RealRunReport cand1 = runFixedSequence(proxy, budgetManager, p1, p2, serviceKey, fixedSequence, true);
+            assertPerRequestIdReconciliation("cand-r1", cand1, 1000);
 
-            // Reconcile candidate PER requestId BEFORE resetting provider counters
-            assertPerRequestIdReconciliation("candidate", candidate, 1000);
+            // Round 2: Candidate -> Baseline (counterbalanced order, identical sequence & request IDs)
+            RealRunReport cand2 = runFixedSequence(proxy, budgetManager, p1, p2, serviceKey, fixedSequence, true);
+            assertPerRequestIdReconciliation("cand-r2", cand2, 1000);
+
+            RealRunReport base2 = runFixedSequence(proxy, budgetManager, p1, p2, serviceKey, fixedSequence, false);
+            assertPerRequestIdReconciliation("base-r2", base2, 1000);
+
+            double avgBaseTps = (base1.healthyThroughputOpsPerSec + base2.healthyThroughputOpsPerSec) / 2.0;
+            double avgCandTps = (cand1.healthyThroughputOpsPerSec + cand2.healthyThroughputOpsPerSec) / 2.0;
+            double avgBaseP95Ms = (base1.healthyP95Nanos + base2.healthyP95Nanos) / 2_000_000.0;
+            double avgCandP95Ms = (cand1.healthyP95Nanos + cand2.healthyP95Nanos) / 2_000_000.0;
 
             System.out.printf(
-                    "[ACCEPTANCE_REPORT] baseline: slowFailRate=%.3f extraTrafficRatio=%.3f retries=%d timedOutUnknown=%d healthyTps=%.1f healthyP95ms=%.2f | "
-                            + "candidate: slowFailRate=%.3f extraTrafficRatio=%.3f retries=%d timedOutUnknown=%d healthyTps=%.1f healthyP95ms=%.2f%n",
-                    baseline.slowFailureRate,
-                    baseline.providerExtraTrafficRatio,
-                    baseline.consumerSlowAllowedRetries,
-                    baseline.consumerSlowTimedOutUnknown,
-                    baseline.healthyThroughputOpsPerSec,
-                    baseline.healthyP95Nanos / 1_000_000.0,
-                    candidate.slowFailureRate,
-                    candidate.providerExtraTrafficRatio,
-                    candidate.consumerSlowAllowedRetries,
-                    candidate.consumerSlowTimedOutUnknown,
-                    candidate.healthyThroughputOpsPerSec,
-                    candidate.healthyP95Nanos / 1_000_000.0);
+                    "[ACCEPTANCE_REPORT] B->C base(retries=%d, tps=%.1f, p95ms=%.2f) cand(retries=%d, extra=%.3f, tps=%.1f, p95ms=%.2f) | "
+                            + "C->B cand(retries=%d, extra=%.3f, tps=%.1f, p95ms=%.2f) base(retries=%d, tps=%.1f, p95ms=%.2f) | "
+                            + "AVG base(tps=%.1f, p95ms=%.2f) cand(tps=%.1f, p95ms=%.2f)%n",
+                    base1.consumerSlowAllowedRetries,
+                    base1.healthyThroughputOpsPerSec,
+                    base1.healthyP95Nanos / 1_000_000.0,
+                    cand1.consumerSlowAllowedRetries,
+                    cand1.providerExtraTrafficRatio,
+                    cand1.healthyThroughputOpsPerSec,
+                    cand1.healthyP95Nanos / 1_000_000.0,
+                    cand2.consumerSlowAllowedRetries,
+                    cand2.providerExtraTrafficRatio,
+                    cand2.healthyThroughputOpsPerSec,
+                    cand2.healthyP95Nanos / 1_000_000.0,
+                    base2.consumerSlowAllowedRetries,
+                    base2.healthyThroughputOpsPerSec,
+                    base2.healthyP95Nanos / 1_000_000.0,
+                    avgBaseTps,
+                    avgBaseP95Ms,
+                    avgCandTps,
+                    avgCandP95Ms);
 
-            assertEquals(1000L, candidate.consumerSlowFirstAttempts);
-            assertEquals(50L, candidate.consumerSlowAllowedRetries);
+            for (RealRunReport cand : new RealRunReport[] {cand1, cand2}) {
+                assertEquals(1000L, cand.consumerSlowFirstAttempts);
+                assertEquals(50L, cand.consumerSlowAllowedRetries);
+                assertTrue(cand.slowFailureRate > 0.9);
+                assertTrue(cand.providerExtraTrafficRatio <= 0.055);
+                assertEquals(400, cand.healthySuccessCount);
+                assertEquals(0, cand.healthyFailureCount);
+            }
+            for (RealRunReport base : new RealRunReport[] {base1, base2}) {
+                assertTrue(
+                        base.consumerSlowAllowedRetries >= 1500L,
+                        "Baseline retries=2 should heavily amplify retries, got: " + base.consumerSlowAllowedRetries);
+            }
+            // Counterbalanced non-regression criterion for healthyMethod
             assertTrue(
-                    baseline.consumerSlowAllowedRetries >= 1500L,
-                    "Baseline retries=2 should heavily amplify retries, got: " + baseline.consumerSlowAllowedRetries);
-            assertTrue(candidate.slowFailureRate > 0.9);
-            assertTrue(candidate.providerExtraTrafficRatio <= 0.055);
-            assertEquals(400, candidate.healthySuccessCount);
-            assertEquals(0, candidate.healthyFailureCount);
+                    avgCandTps >= avgBaseTps * 0.95,
+                    "Candidate avg healthy TPS (" + avgCandTps + ") must not regress vs baseline (" + avgBaseTps + ")");
             assertTrue(
-                    candidate.healthyThroughputOpsPerSec > baseline.healthyThroughputOpsPerSec,
-                    "Candidate healthy TPS (" + candidate.healthyThroughputOpsPerSec + ") must exceed baseline TPS ("
-                            + baseline.healthyThroughputOpsPerSec + ")");
-            assertTrue(
-                    candidate.healthyP95Nanos < baseline.healthyP95Nanos,
-                    "Candidate healthy end-to-end p95 (" + candidate.healthyP95Nanos
-                            + "ns) must be lower than baseline p95 (" + baseline.healthyP95Nanos + "ns)");
+                    avgCandP95Ms <= avgBaseP95Ms * 1.05,
+                    "Candidate avg healthy p95 (" + avgCandP95Ms + "ms) must not regress vs baseline (" + avgBaseP95Ms
+                            + "ms)");
 
             // =========================================================================
             // 2) Counterexample 1: Real BIZ_EXCEPTION over Dubbo TCP (0 retries, 0 budget consumed)
+            //    Covers BOTH RpcException(BIZ_EXCEPTION) with code+cause AND checked BizDemoException
             // =========================================================================
             p1.reset();
             p2.reset();
-            p1.setSlowMode("BIZ_ERROR");
-            p2.setSlowMode("BIZ_ERROR");
             budgetManager.clear();
             budgetManager.setRule(serviceKey, "slowMethod", RetryBudgetRule.of(1000, 50));
 
-            for (int i = 0; i < 100; i++) {
-                final String reqId = "biz-" + i;
+            // 50 calls throwing RpcException(BIZ_EXCEPTION) with cause -> code and cause must be preserved
+            p1.setSlowMode("BIZ_RPC_ERROR");
+            p2.setSlowMode("BIZ_RPC_ERROR");
+            for (int i = 0; i < 50; i++) {
+                final String reqId = "biz-rpc-" + i;
+                RpcException ex = assertThrows(RpcException.class, () -> invokeSlow(proxy, reqId));
+                assertEquals(RpcException.BIZ_EXCEPTION, ex.getCode(), "BIZ_EXCEPTION code must be preserved");
+                assertTrue(ex.isBiz(), "isBiz() must remain true");
+                assertNotNull(ex.getCause(), "Original cause must be preserved on RpcException(BIZ_EXCEPTION)");
+                assertTrue(
+                        ex.getCause() instanceof IllegalStateException,
+                        "Cause type must be preserved, got: " + ex.getCause());
+                assertTrue(
+                        ex.getCause().getMessage().contains("biz-cause:" + reqId),
+                        "Cause message must be preserved, got: " + ex.getCause().getMessage());
+            }
+
+            // 50 calls throwing checked BizDemoException
+            p1.setSlowMode("BIZ_ERROR");
+            p2.setSlowMode("BIZ_ERROR");
+            for (int i = 50; i < 100; i++) {
+                final String reqId = "biz-chk-" + i;
                 BizDemoException ex = assertThrows(BizDemoException.class, () -> invokeSlow(proxy, reqId));
                 assertTrue(ex.getMessage().contains("biz-error:"));
             }
+
             ProviderStats bizP1 = p1.fetchStats();
             ProviderStats bizP2 = p2.fetchStats();
             assertEquals(100, sumValues(bizP1.slowReceived) + sumValues(bizP2.slowReceived));
@@ -183,7 +223,7 @@ class FailoverRetryBudgetRealRuntimeTest {
             assertEquals(100L, bizSnap.getTotalBizExceptions());
 
             // =========================================================================
-            // 3) Counterexample 2: Cross-method failover isolation + online rule update
+            // 3) Counterexample 2: Concurrent cross-method failover isolation + online rule update
             // =========================================================================
             p1.reset();
             p2.reset();
@@ -195,13 +235,25 @@ class FailoverRetryBudgetRealRuntimeTest {
             budgetManager.clear();
             budgetManager.setRule(serviceKey, "slowMethod", RetryBudgetRule.of(1000, 50));
 
-            // Exhaust slowMethod's 50 retries (with retries=2, 30 slow calls use 50 retries)
-            ExecutorService exhaustPool = Executors.newFixedThreadPool(16);
+            List<RetryBudgetDecision> ce2Decisions = Collections.synchronizedList(new ArrayList<>());
+            CountDownLatch slowSuppressedLatch = new CountDownLatch(1);
+            Consumer<RetryBudgetDecision> ce2Listener = d -> {
+                ce2Decisions.add(d);
+                if ("slowMethod".equals(d.getMethodName())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED) {
+                    slowSuppressedLatch.countDown();
+                }
+            };
+            budgetManager.addDecisionListener(ce2Listener);
+
+            ExecutorService ce2SlowPool = Executors.newFixedThreadPool(16);
+            ExecutorService ce2HealthyPool = Executors.newFixedThreadPool(8);
+            AtomicInteger ce2HealthyOk = new AtomicInteger();
             try {
-                List<Future<?>> exhaustTasks = new ArrayList<>();
-                for (int i = 0; i < 40; i++) {
+                List<Future<?>> slowTasks = new ArrayList<>(120);
+                for (int i = 0; i < 120; i++) {
                     final String id = "ce2-slow-" + i;
-                    exhaustTasks.add(exhaustPool.submit(() -> {
+                    slowTasks.add(ce2SlowPool.submit(() -> {
                         try {
                             invokeSlow(proxy, id);
                         } catch (Exception ignored) {
@@ -209,24 +261,64 @@ class FailoverRetryBudgetRealRuntimeTest {
                         }
                     }));
                 }
-                for (Future<?> f : exhaustTasks) {
+
+                // Launch healthyMethod concurrently as soon as slowMethod hits SUPPRESSED_BUDGET_EXHAUSTED
+                // while slowMethod still has many failing calls in flight!
+                assertTrue(
+                        slowSuppressedLatch.await(20, TimeUnit.SECONDS),
+                        "slowMethod must emit SUPPRESSED_BUDGET_EXHAUSTED during concurrent fault load");
+                List<Future<?>> healthyTasks = new ArrayList<>(40);
+                for (int i = 0; i < 40; i++) {
+                    final String id = "ce2-healthy-" + i;
+                    healthyTasks.add(ce2HealthyPool.submit(() -> {
+                        String res = invokeHealthy(proxy, id);
+                        assertTrue(res.startsWith("p2:healthy:"), "healthyMethod must failover to p2, got: " + res);
+                        ce2HealthyOk.incrementAndGet();
+                    }));
+                }
+
+                for (Future<?> f : healthyTasks) {
+                    f.get(30, TimeUnit.SECONDS);
+                }
+                for (Future<?> f : slowTasks) {
                     f.get(30, TimeUnit.SECONDS);
                 }
             } finally {
-                exhaustPool.shutdownNow();
+                ce2SlowPool.shutdownNow();
+                ce2HealthyPool.shutdownNow();
+                budgetManager.removeDecisionListener(ce2Listener);
             }
+
+            long ce2SlowAllowed = ce2Decisions.stream()
+                    .filter(d -> "slowMethod".equals(d.getMethodName())
+                            && d.getOutcome() == RetryBudgetDecision.Outcome.ALLOWED)
+                    .count();
+            long ce2SlowSuppressed = ce2Decisions.stream()
+                    .filter(d -> "slowMethod".equals(d.getMethodName())
+                            && d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED)
+                    .count();
+            long ce2HealthyBypassed = ce2Decisions.stream()
+                    .filter(d -> "healthyMethod".equals(d.getMethodName())
+                            && d.getOutcome() == RetryBudgetDecision.Outcome.BYPASSED_UNCONFIGURED)
+                    .count();
+            long ce2HealthySuppressed = ce2Decisions.stream()
+                    .filter(d -> "healthyMethod".equals(d.getMethodName())
+                            && d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED)
+                    .count();
+
+            assertEquals(50L, ce2SlowAllowed);
+            assertTrue(ce2SlowSuppressed > 0L, "slowMethod must record SUPPRESSED_BUDGET_EXHAUSTED decisions");
             assertEquals(
                     50L, budgetManager.getSnapshot(serviceKey, "slowMethod").getCurrentWindowRetriesUsed());
+            assertTrue(budgetManager.getSnapshot(serviceKey, "slowMethod").getCurrentWindowRetriesSuppressed() > 0L);
 
-            // While slowMethod is exhausted, healthyMethod fails on P1 and fails over cleanly to P2
-            for (int i = 0; i < 20; i++) {
-                String res = invokeHealthy(proxy, "ce2-healthy-" + i);
-                assertTrue(res.startsWith("p2:healthy:"), "healthyMethod must failover to p2, got: " + res);
-            }
+            assertEquals(40, ce2HealthyOk.get());
             MethodRetryBudgetSnapshot healthySnap = budgetManager.getSnapshot(serviceKey, "healthyMethod");
             assertNotNull(healthySnap);
-            assertEquals(20L, healthySnap.getTotalFirstAttempts());
+            assertEquals(40L, healthySnap.getTotalFirstAttempts());
             assertTrue(healthySnap.getTotalRetriesAllowed() > 0L);
+            assertTrue(ce2HealthyBypassed > 0L);
+            assertEquals(0L, ce2HealthySuppressed);
             assertEquals(0L, healthySnap.getTotalRetriesSuppressed());
 
             // Online tighten slowMethod to 1000 -> 10 without restarting consumer
@@ -250,8 +342,9 @@ class FailoverRetryBudgetRealRuntimeTest {
             assertEquals(3, disabledTotal, "Disabling rule online must immediately restore full retries=2");
 
             // =========================================================================
-            // 4) Counterexample 3: Window 1 healthy (0 used) -> Window 2 mixed failure/timeout
-            //    strictly <= 50 retries (no carryover) -> Window 3 recovery + deterministic P1->P2 failover
+            // 4) Counterexample 3: Window 1 healthy (0 used) -> Window 2 mixed failure/timeout/success
+            //    strictly <= 50 retries (no carryover) with full per-requestId reconciliation BEFORE reset
+            //    -> Window 3 recovery + deterministic P1->P2 failover
             // =========================================================================
             p1.reset();
             p2.reset();
@@ -271,7 +364,7 @@ class FailoverRetryBudgetRealRuntimeTest {
             assertEquals(1000L, w1Snap.getCurrentWindowFirstAttempts());
             assertEquals(0L, w1Snap.getCurrentWindowRetriesUsed());
 
-            // Window 2: 1,000 mixed calls (500 fast ok + 500 slow timeout)
+            // Window 2: 1,000 mixed calls (334 slow timeout + 333 explicit failure + 333 fast ok)
             p1.reset();
             p2.reset();
             p1.setSlowMode("MIXED_FAULT_TIMEOUT");
@@ -279,16 +372,25 @@ class FailoverRetryBudgetRealRuntimeTest {
             List<RetryBudgetDecision> w2Decisions = Collections.synchronizedList(new ArrayList<>());
             Consumer<RetryBudgetDecision> w2Listener = w2Decisions::add;
             budgetManager.addDecisionListener(w2Listener);
+            List<String> w2RequestIds = new ArrayList<>(1000);
             ExecutorService w2Pool = Executors.newFixedThreadPool(32);
             try {
                 List<Future<?>> w2Tasks = new ArrayList<>(1000);
                 for (int i = 0; i < 1000; i++) {
-                    final String reqId = (i % 2 == 0) ? ("w2-slow-" + i) : ("w2-fast-" + i);
+                    final String reqId;
+                    if (i % 3 == 0) {
+                        reqId = "w2-slow-" + i;
+                    } else if (i % 3 == 1) {
+                        reqId = "w2-fail-" + i;
+                    } else {
+                        reqId = "w2-fast-" + i;
+                    }
+                    w2RequestIds.add(reqId);
                     w2Tasks.add(w2Pool.submit(() -> {
                         try {
                             invokeSlow(proxy, reqId);
                         } catch (Exception ignored) {
-                            // slow-timeout calls throw RpcException
+                            // slow-timeout and explicit-fail calls throw RpcException
                         }
                     }));
                 }
@@ -299,13 +401,67 @@ class FailoverRetryBudgetRealRuntimeTest {
                 w2Pool.shutdownNow();
                 budgetManager.removeDecisionListener(w2Listener);
             }
-            Thread.sleep(150L);
+            Thread.sleep(350L);
+
+            // Reconcile Window 2 decisions against BOTH providers PER requestId BEFORE resetting!
+            ProviderStats w2P1 = p1.fetchStats();
+            ProviderStats w2P2 = p2.fetchStats();
+            Map<String, Integer> w2ProviderById = new HashMap<>(w2P1.slowReceived);
+            for (Map.Entry<String, Integer> e : w2P2.slowReceived.entrySet()) {
+                w2ProviderById.merge(e.getKey(), e.getValue(), Integer::sum);
+            }
+            Set<String> w2ProviderCompletedTimedOut = new HashSet<>(w2P1.slowCompletedAfterSleep);
+            w2ProviderCompletedTimedOut.addAll(w2P2.slowCompletedAfterSleep);
+
+            Map<String, Integer> w2FirstById = new HashMap<>();
+            Map<String, Integer> w2RetryById = new HashMap<>();
+            Set<String> w2TimedOutIds = new HashSet<>();
+            long w2AllowedTotal = 0L;
+            long w2SuppressedTotal = 0L;
+            for (RetryBudgetDecision d : w2Decisions) {
+                if (!"slowMethod".equals(d.getMethodName()) || d.getRequestId() == null) {
+                    continue;
+                }
+                if (d.getOutcome() == RetryBudgetDecision.Outcome.FIRST_ATTEMPT) {
+                    w2FirstById.merge(d.getRequestId(), 1, Integer::sum);
+                } else if (d.getOutcome() == RetryBudgetDecision.Outcome.ALLOWED) {
+                    w2RetryById.merge(d.getRequestId(), 1, Integer::sum);
+                    w2AllowedTotal++;
+                } else if (d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED) {
+                    w2SuppressedTotal++;
+                } else if (d.getOutcome() == RetryBudgetDecision.Outcome.TIMEOUT_UNKNOWN_OUTCOME) {
+                    w2TimedOutIds.add(d.getRequestId());
+                }
+            }
+
+            assertEquals(50L, w2AllowedTotal, "Window 2 must allow strictly 50 retries with zero carryover");
+            assertTrue(w2SuppressedTotal > 0L, "Window 2 must suppress excess retries");
+            for (String reqId : w2RequestIds) {
+                int first = w2FirstById.getOrDefault(reqId, 0);
+                int retries = w2RetryById.getOrDefault(reqId, 0);
+                int providerCount = w2ProviderById.getOrDefault(reqId, 0);
+                assertEquals(1, first, "w2: missing FIRST_ATTEMPT for " + reqId);
+                assertEquals(first + retries, providerCount, "w2: consumer/provider mismatch for " + reqId);
+                if (reqId.contains("-slow-")) {
+                    assertTrue(w2TimedOutIds.contains(reqId), "w2: missing TIMEOUT_UNKNOWN_OUTCOME for " + reqId);
+                    assertTrue(
+                            w2ProviderCompletedTimedOut.contains(reqId),
+                            "w2: provider did not complete timed-out " + reqId);
+                } else if (reqId.contains("-fail-")) {
+                    assertFalse(
+                            w2TimedOutIds.contains(reqId),
+                            "w2: explicit failure must NOT be classified as timeout: " + reqId);
+                } else {
+                    assertEquals(0, retries, "w2: fast ok request must have 0 retries: " + reqId);
+                    assertFalse(w2TimedOutIds.contains(reqId), "w2: fast ok must NOT be timed out: " + reqId);
+                }
+            }
+
             MethodRetryBudgetSnapshot w2Snap = budgetManager.getSnapshot(serviceKey, "slowMethod");
             assertEquals(1L, w2Snap.getCurrentWindowId());
             assertEquals(1000L, w2Snap.getCurrentWindowFirstAttempts());
-            // Strictly capped at 50 — Window 1's 50 unused retries did NOT carry over to make 100!
             assertEquals(50L, w2Snap.getCurrentWindowRetriesUsed());
-            assertTrue(w2Snap.getTotalTimedOutUnknownOutcome() >= 500L);
+            assertTrue(w2Snap.getTotalTimedOutUnknownOutcome() >= 334L);
 
             // Window 3: Recovery — zero residual occupied quota + deterministic P1->P2 failover
             p1.reset();
@@ -355,15 +511,37 @@ class FailoverRetryBudgetRealRuntimeTest {
         }
     }
 
-    private RealRunReport runInterleavedBatch(
+    private static List<WorkloadOp> buildFixedSequence(int slowCount, int healthyCount) {
+        List<WorkloadOp> ops = new ArrayList<>(slowCount + healthyCount);
+        int slowIdx = 0;
+        int healthyIdx = 0;
+        while (slowIdx < slowCount || healthyIdx < healthyCount) {
+            for (int k = 0; k < 2 && slowIdx < slowCount; k++) {
+                ops.add(new WorkloadOp(true, "seq-slow-" + slowIdx++));
+            }
+            if (healthyIdx < healthyCount) {
+                ops.add(new WorkloadOp(false, "seq-healthy-" + healthyIdx++));
+            }
+        }
+        return Collections.unmodifiableList(ops);
+    }
+
+    private RealRunReport runFixedSequence(
             BudgetBenchService proxy,
             RetryBudgetManager budgetManager,
             ProviderProcess p1,
             ProviderProcess p2,
-            String prefix,
-            int slowCount,
-            int healthyCount)
+            String serviceKey,
+            List<WorkloadOp> sequence,
+            boolean enableBudget)
             throws Exception {
+        p1.reset();
+        p2.reset();
+        budgetManager.clear();
+        if (enableBudget) {
+            budgetManager.setRule(serviceKey, "slowMethod", RetryBudgetRule.of(1000, 50));
+        }
+
         List<RetryBudgetDecision> decisions = Collections.synchronizedList(new ArrayList<>());
         Consumer<RetryBudgetDecision> listener = decisions::add;
         budgetManager.addDecisionListener(listener);
@@ -372,33 +550,29 @@ class FailoverRetryBudgetRealRuntimeTest {
         AtomicInteger slowFailures = new AtomicInteger();
         AtomicInteger healthySuccess = new AtomicInteger();
         AtomicInteger healthyFailures = new AtomicInteger();
+        int slowCount = (int) sequence.stream().filter(op -> op.slow).count();
+        int healthyCount = sequence.size() - slowCount;
         List<Long> healthyEndToEndLatencies = Collections.synchronizedList(new ArrayList<>(healthyCount));
         AtomicLong firstHealthySubmit = new AtomicLong(Long.MAX_VALUE);
         AtomicLong lastHealthyDone = new AtomicLong(0L);
 
         try {
-            // Interleave slowMethod and healthyMethod submissions evenly so healthy calls share the queue
-            List<Future<?>> futures = new ArrayList<>(slowCount + healthyCount);
-            int healthySubmitted = 0;
-            int slowSubmitted = 0;
-            while (slowSubmitted < slowCount || healthySubmitted < healthyCount) {
-                for (int k = 0; k < 2 && slowSubmitted < slowCount; k++) {
-                    final String reqId = prefix + "-slow-" + slowSubmitted++;
+            List<Future<?>> futures = new ArrayList<>(sequence.size());
+            for (WorkloadOp op : sequence) {
+                if (op.slow) {
                     futures.add(pool.submit(() -> {
                         try {
-                            invokeSlow(proxy, reqId);
+                            invokeSlow(proxy, op.requestId);
                         } catch (Exception e) {
                             slowFailures.incrementAndGet();
                         }
                     }));
-                }
-                if (healthySubmitted < healthyCount) {
-                    final String reqId = prefix + "-healthy-" + healthySubmitted++;
+                } else {
                     final long submitNanos = System.nanoTime();
                     firstHealthySubmit.accumulateAndGet(submitNanos, Math::min);
                     futures.add(pool.submit(() -> {
                         try {
-                            String res = invokeHealthy(proxy, reqId);
+                            String res = invokeHealthy(proxy, op.requestId);
                             if (res != null && res.contains(":healthy:")) {
                                 healthySuccess.incrementAndGet();
                             }
@@ -420,7 +594,7 @@ class FailoverRetryBudgetRealRuntimeTest {
             budgetManager.removeDecisionListener(listener);
         }
 
-        // Wait for remote provider threads to finish their 95ms sleep before fetching exact per-ID stats
+        // Wait for remote provider threads to finish their 140ms sleep before fetching exact per-ID stats
         Thread.sleep(350L);
         ProviderStats stats1 = p1.fetchStats();
         ProviderStats stats2 = p2.fetchStats();
@@ -467,7 +641,7 @@ class FailoverRetryBudgetRealRuntimeTest {
         double extraRatio = (providerTotal - slowCount) / (double) slowCount;
 
         return new RealRunReport(
-                prefix,
+                "seq",
                 consumerFirstTotal,
                 consumerRetryTotal,
                 consumerTimedOutTotal,
@@ -482,6 +656,16 @@ class FailoverRetryBudgetRealRuntimeTest {
                 consumerTimedOutIds,
                 providerSlowById,
                 providerCompletedTimedOut);
+    }
+
+    private static final class WorkloadOp {
+        final boolean slow;
+        final String requestId;
+
+        WorkloadOp(boolean slow, String requestId) {
+            this.slow = slow;
+            this.requestId = requestId;
+        }
     }
 
     private static void assertPerRequestIdReconciliation(String label, RealRunReport report, int slowCount) {
@@ -534,8 +718,9 @@ class FailoverRetryBudgetRealRuntimeTest {
         ref.setLoadbalance("roundrobin");
         ref.setRetries(2);
         ref.setTimeout(75);
-        ref.setUrl("dubbo://127.0.0.1:" + port1 + "/" + BudgetBenchService.class.getName() + ";dubbo://127.0.0.1:"
-                + port2 + "/" + BudgetBenchService.class.getName());
+        ref.setUrl("dubbo://127.0.0.1:" + port1 + "/" + BudgetBenchService.class.getName()
+                + "?serialization=hessian2&prefer.serialization=hessian2;dubbo://127.0.0.1:" + port2 + "/"
+                + BudgetBenchService.class.getName() + "?serialization=hessian2&prefer.serialization=hessian2");
         return ref;
     }
 

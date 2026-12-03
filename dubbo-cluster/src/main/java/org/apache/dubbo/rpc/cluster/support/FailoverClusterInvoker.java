@@ -22,6 +22,8 @@ import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.common.utils.StringUtils;
+import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
@@ -37,6 +39,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_RETRIES;
 import static org.apache.dubbo.common.constants.CommonConstants.RETRIES_KEY;
@@ -70,7 +75,7 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
         String serviceKey = resolveServiceKey(consumerUrl);
         String requestId = resolveRequestId(invocation);
         RetryBudgetManager budgetManager = RetryBudgetManager.fromUrl(consumerUrl);
-        budgetManager.recordFirstAttempt(this::getUrl, serviceKey, methodName, requestId);
+        budgetManager.recordFirstAttempt(this, this::getUrl, serviceKey, methodName, requestId);
         // retry loop.
         RpcException le = null; // last exception.
         RetryBudgetDecision suppressedDecision = null;
@@ -81,8 +86,15 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             // Reselect before retry to avoid a change of candidate `invokers`.
             // NOTE: if `invokers` changed, then `invoked` also lose accuracy.
             if (i > 0) {
+                checkWhetherDestroyed();
+                copyInvokers = list(invocation);
+                // check again
+                checkInvokers(copyInvokers, invocation);
+            }
+            Invoker<T> invoker = select(loadbalance, invocation, copyInvokers, invoked);
+            if (i > 0) {
                 RetryBudgetDecision decision =
-                        budgetManager.tryAcquireRetry(this::getUrl, serviceKey, methodName, requestId, i, le);
+                        budgetManager.tryAcquireRetry(this, this::getUrl, serviceKey, methodName, requestId, i, le);
                 if (!decision.isAllowed()) {
                     suppressedDecision = decision;
                     if (logger.isDebugEnabled()) {
@@ -90,24 +102,42 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                     }
                     break;
                 }
-                checkWhetherDestroyed();
-                copyInvokers = list(invocation);
-                // check again
-                checkInvokers(copyInvokers, invocation);
             }
-            Invoker<T> invoker = select(loadbalance, invocation, copyInvokers, invoked);
             invoked.add(invoker);
             RpcContext.getServiceContext().setInvokers((List) invoked);
             actualAttempts++;
             boolean success = false;
             try {
                 Result result = invokeWithContext(invoker, invocation);
+                if (result instanceof AsyncRpcResult) {
+                    CompletableFuture<AppResponse> responseFuture = ((AsyncRpcResult) result).getResponseFuture();
+                    if (responseFuture != null && responseFuture.isCompletedExceptionally()) {
+                        Throwable asyncEx = unwrapCompletedException(responseFuture);
+                        if (asyncEx instanceof RpcException) {
+                            throw (RpcException) asyncEx;
+                        }
+                        if (asyncEx != null) {
+                            throw asyncEx;
+                        }
+                    }
+                }
                 if (result != null && result.hasException()) {
                     Throwable ex = result.getException();
-                    RpcException bizEx = ex instanceof RpcException
-                            ? (RpcException) ex
-                            : new RpcException(RpcException.BIZ_EXCEPTION, ex.getMessage(), ex);
-                    budgetManager.recordBizException(serviceKey, methodName, requestId, i, bizEx);
+                    if (ex instanceof RpcException) {
+                        RpcException rpcEx = (RpcException) ex;
+                        if (rpcEx.isBiz()) {
+                            budgetManager.recordBizException(serviceKey, methodName, requestId, i, rpcEx);
+                        } else if (rpcEx.isTimeout()) {
+                            budgetManager.recordTimeoutUnknownOutcome(serviceKey, methodName, requestId, i, rpcEx);
+                        }
+                    } else if (ex != null) {
+                        budgetManager.recordBizException(
+                                serviceKey,
+                                methodName,
+                                requestId,
+                                i,
+                                new RpcException(RpcException.BIZ_EXCEPTION, ex.getMessage(), ex));
+                    }
                 }
                 if (le != null && logger.isWarnEnabled()) {
                     logger.warn(
@@ -160,6 +190,22 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                         + Version.getVersion() + ". Last error is: "
                         + le.getMessage(),
                 le.getCause() != null ? le.getCause() : le);
+    }
+
+    private static Throwable unwrapCompletedException(CompletableFuture<AppResponse> responseFuture) {
+        try {
+            responseFuture.getNow(null);
+            return null;
+        } catch (CompletionException e) {
+            Throwable cause = e.getCause();
+            while (cause instanceof CompletionException || cause instanceof ExecutionException) {
+                if (cause.getCause() == null) {
+                    break;
+                }
+                cause = cause.getCause();
+            }
+            return cause != null ? cause : e;
+        }
     }
 
     private String resolveServiceKey(URL consumerUrl) {
