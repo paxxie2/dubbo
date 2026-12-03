@@ -25,7 +25,7 @@ import java.util.Deque;
 /**
  * Thread-safe, per-method shared retry budget tracker within a single consumer process.
  * Enforces discrete complete windows of {@code windowSize} first attempts with at most
- * {@code maxRetries} retries and strictly zero carryover across windows.
+ * {@code maxRetries} retries admitted in the current window and strictly zero carryover across windows.
  */
 public final class MethodRetryBudget {
 
@@ -40,10 +40,6 @@ public final class MethodRetryBudget {
     private long currentWindowFirstAttempts;
     private long currentWindowRetriesUsed;
     private long currentWindowRetriesSuppressed;
-
-    private long prevWindowId = -1L;
-    private long prevWindowFirstAttempts;
-    private long prevWindowRetriesUsed;
 
     private long totalFirstAttempts;
     private long totalRetriesAllowed;
@@ -72,19 +68,29 @@ public final class MethodRetryBudget {
 
     /**
      * Record a first attempt (attempt 0). First attempts are never blocked by retry budget.
-     *
-     * @return the window ID assigned to this invocation, or -1 if the budget is disabled.
      */
-    public long recordFirstAttempt(RetryBudgetRule effectiveRule) {
+    public RetryBudgetDecision recordFirstAttempt(RetryBudgetRule effectiveRule, String requestId) {
+        long now = System.currentTimeMillis();
         synchronized (lock) {
             applyRuleLocked(effectiveRule == null ? RetryBudgetRule.disabled() : effectiveRule);
             if (!activeRule.isEnabled()) {
-                return -1L;
+                return new RetryBudgetDecision(
+                        serviceKey,
+                        methodName,
+                        requestId,
+                        0,
+                        RetryBudgetDecision.Outcome.FIRST_ATTEMPT,
+                        currentWindowId,
+                        currentWindowFirstAttempts,
+                        currentWindowRetriesUsed,
+                        0,
+                        0,
+                        -1,
+                        false,
+                        "First attempt recorded (retry budget disabled/unconfigured) for method " + methodName,
+                        now);
             }
             if (currentWindowFirstAttempts >= activeRule.getWindowSize()) {
-                prevWindowId = currentWindowId;
-                prevWindowFirstAttempts = currentWindowFirstAttempts;
-                prevWindowRetriesUsed = currentWindowRetriesUsed;
                 currentWindowId++;
                 currentWindowFirstAttempts = 0L;
                 currentWindowRetriesUsed = 0L;
@@ -92,19 +98,32 @@ public final class MethodRetryBudget {
             }
             currentWindowFirstAttempts++;
             totalFirstAttempts++;
-            return currentWindowId;
+            return new RetryBudgetDecision(
+                    serviceKey,
+                    methodName,
+                    requestId,
+                    0,
+                    RetryBudgetDecision.Outcome.FIRST_ATTEMPT,
+                    currentWindowId,
+                    currentWindowFirstAttempts,
+                    currentWindowRetriesUsed,
+                    activeRule.getWindowSize(),
+                    activeRule.getMaxRetries(),
+                    -1,
+                    false,
+                    "First attempt recorded for method " + methodName
+                            + " in window " + currentWindowId
+                            + " (firstAttempts=" + currentWindowFirstAttempts + "/" + activeRule.getWindowSize() + ")",
+                    now);
         }
     }
 
     /**
-     * Evaluate and atomically consume a retry slot for the given invocation's window.
+     * Evaluate and atomically consume a retry slot from the window current at retry time.
+     * Never borrows unused quota from any previous window.
      */
     public RetryBudgetDecision tryAcquireRetry(
-            RetryBudgetRule effectiveRule,
-            long assignedWindowId,
-            String requestId,
-            int attemptIndex,
-            RpcException lastException) {
+            RetryBudgetRule effectiveRule, String requestId, int attemptIndex, RpcException lastException) {
         int exCode = lastException != null ? lastException.getCode() : -1;
         boolean timedOut = lastException != null && lastException.isTimeout();
         long now = System.currentTimeMillis();
@@ -133,46 +152,19 @@ public final class MethodRetryBudget {
 
             int windowSize = activeRule.getWindowSize();
             int maxRetries = activeRule.getMaxRetries();
-            long targetWindowId = assignedWindowId < 0 ? currentWindowId : assignedWindowId;
-
-            if (targetWindowId == currentWindowId) {
-                if (currentWindowRetriesUsed < maxRetries) {
-                    currentWindowRetriesUsed++;
-                    totalRetriesAllowed++;
-                    String reason = "Retry allowed for method " + methodName
-                            + " in window " + currentWindowId
-                            + " (used=" + currentWindowRetriesUsed + "/" + maxRetries
-                            + ", firstAttempts=" + currentWindowFirstAttempts + "/" + windowSize + ")";
-                    RetryBudgetDecision decision = new RetryBudgetDecision(
-                            serviceKey,
-                            methodName,
-                            requestId,
-                            attemptIndex,
-                            RetryBudgetDecision.Outcome.ALLOWED,
-                            currentWindowId,
-                            currentWindowFirstAttempts,
-                            currentWindowRetriesUsed,
-                            windowSize,
-                            maxRetries,
-                            exCode,
-                            timedOut,
-                            reason,
-                            now);
-                    recordDecisionLocked(decision);
-                    return decision;
-                }
-                currentWindowRetriesSuppressed++;
-                totalRetriesSuppressed++;
-                String reason = "Retry suppressed for method " + methodName
+            if (currentWindowRetriesUsed < maxRetries) {
+                currentWindowRetriesUsed++;
+                totalRetriesAllowed++;
+                String reason = "Retry allowed for method " + methodName
                         + " in window " + currentWindowId
-                        + ": shared budget exhausted (used=" + currentWindowRetriesUsed + "/" + maxRetries
+                        + " (used=" + currentWindowRetriesUsed + "/" + maxRetries
                         + ", firstAttempts=" + currentWindowFirstAttempts + "/" + windowSize + ")";
                 RetryBudgetDecision decision = new RetryBudgetDecision(
                         serviceKey,
                         methodName,
                         requestId,
                         attemptIndex,
-                        RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED,
+                        RetryBudgetDecision.Outcome.ALLOWED,
                         currentWindowId,
                         currentWindowFirstAttempts,
                         currentWindowRetriesUsed,
@@ -186,69 +178,21 @@ public final class MethodRetryBudget {
                 return decision;
             }
 
-            if (targetWindowId == prevWindowId) {
-                if (prevWindowRetriesUsed < maxRetries) {
-                    prevWindowRetriesUsed++;
-                    totalRetriesAllowed++;
-                    String reason = "Retry allowed for method " + methodName
-                            + " in previous window " + prevWindowId
-                            + " (used=" + prevWindowRetriesUsed + "/" + maxRetries
-                            + ", firstAttempts=" + prevWindowFirstAttempts + "/" + windowSize + ")";
-                    RetryBudgetDecision decision = new RetryBudgetDecision(
-                            serviceKey,
-                            methodName,
-                            requestId,
-                            attemptIndex,
-                            RetryBudgetDecision.Outcome.ALLOWED,
-                            prevWindowId,
-                            prevWindowFirstAttempts,
-                            prevWindowRetriesUsed,
-                            windowSize,
-                            maxRetries,
-                            exCode,
-                            timedOut,
-                            reason,
-                            now);
-                    recordDecisionLocked(decision);
-                    return decision;
-                }
-                totalRetriesSuppressed++;
-                String reason = "Retry suppressed for method " + methodName
-                        + " in previous window " + prevWindowId
-                        + ": shared budget exhausted (used=" + prevWindowRetriesUsed + "/" + maxRetries
-                        + ", firstAttempts=" + prevWindowFirstAttempts + "/" + windowSize + ")";
-                RetryBudgetDecision decision = new RetryBudgetDecision(
-                        serviceKey,
-                        methodName,
-                        requestId,
-                        attemptIndex,
-                        RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED,
-                        prevWindowId,
-                        prevWindowFirstAttempts,
-                        prevWindowRetriesUsed,
-                        windowSize,
-                        maxRetries,
-                        exCode,
-                        timedOut,
-                        reason,
-                        now);
-                recordDecisionLocked(decision);
-                return decision;
-            }
-
+            currentWindowRetriesSuppressed++;
             totalRetriesSuppressed++;
             String reason = "Retry suppressed for method " + methodName
-                    + ": origin window " + targetWindowId
-                    + " expired (currentWindow=" + currentWindowId + ", no carryover)";
+                    + " in window " + currentWindowId
+                    + ": shared budget exhausted (used=" + currentWindowRetriesUsed + "/" + maxRetries
+                    + ", firstAttempts=" + currentWindowFirstAttempts + "/" + windowSize + ")";
             RetryBudgetDecision decision = new RetryBudgetDecision(
                     serviceKey,
                     methodName,
                     requestId,
                     attemptIndex,
                     RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED,
-                    targetWindowId,
-                    0L,
-                    maxRetries,
+                    currentWindowId,
+                    currentWindowFirstAttempts,
+                    currentWindowRetriesUsed,
                     windowSize,
                     maxRetries,
                     exCode,
@@ -263,13 +207,11 @@ public final class MethodRetryBudget {
     /**
      * Record a business exception without retrying or consuming retry budget.
      */
-    public RetryBudgetDecision recordBizException(
-            long assignedWindowId, String requestId, int attemptIndex, RpcException bizException) {
+    public RetryBudgetDecision recordBizException(String requestId, int attemptIndex, RpcException bizException) {
         int exCode = bizException != null ? bizException.getCode() : RpcException.BIZ_EXCEPTION;
         long now = System.currentTimeMillis();
         synchronized (lock) {
             totalBizExceptions++;
-            long windowId = assignedWindowId >= 0 ? assignedWindowId : currentWindowId;
             String reason = "Business exception skipped retry without consuming budget for method " + methodName;
             RetryBudgetDecision decision = new RetryBudgetDecision(
                     serviceKey,
@@ -277,7 +219,7 @@ public final class MethodRetryBudget {
                     requestId,
                     attemptIndex,
                     RetryBudgetDecision.Outcome.SKIPPED_BIZ_EXCEPTION,
-                    windowId,
+                    currentWindowId,
                     currentWindowFirstAttempts,
                     currentWindowRetriesUsed,
                     activeRule.getWindowSize(),
@@ -294,9 +236,31 @@ public final class MethodRetryBudget {
     /**
      * Separately account for an attempt that timed out after being sent (outcome unknown on provider).
      */
-    public void recordTimeoutUnknownOutcome() {
+    public RetryBudgetDecision recordTimeoutUnknownOutcome(
+            String requestId, int attemptIndex, RpcException timeoutException) {
+        int exCode = timeoutException != null ? timeoutException.getCode() : RpcException.TIMEOUT_EXCEPTION;
+        long now = System.currentTimeMillis();
         synchronized (lock) {
             totalTimedOutUnknownOutcome++;
+            String reason = "Attempt " + attemptIndex + " timed out after dispatch (outcome unknown on provider)"
+                    + " for method " + methodName + " in window " + currentWindowId;
+            RetryBudgetDecision decision = new RetryBudgetDecision(
+                    serviceKey,
+                    methodName,
+                    requestId,
+                    attemptIndex,
+                    RetryBudgetDecision.Outcome.TIMEOUT_UNKNOWN_OUTCOME,
+                    currentWindowId,
+                    currentWindowFirstAttempts,
+                    currentWindowRetriesUsed,
+                    activeRule.getWindowSize(),
+                    activeRule.getMaxRetries(),
+                    exCode,
+                    true,
+                    reason,
+                    now);
+            recordDecisionLocked(decision);
+            return decision;
         }
     }
 
@@ -330,9 +294,6 @@ public final class MethodRetryBudget {
             currentWindowRetriesUsed = 0L;
             currentWindowRetriesSuppressed = 0L;
         }
-        prevWindowId = -1L;
-        prevWindowFirstAttempts = 0L;
-        prevWindowRetriesUsed = 0L;
     }
 
     private void recordDecisionLocked(RetryBudgetDecision decision) {

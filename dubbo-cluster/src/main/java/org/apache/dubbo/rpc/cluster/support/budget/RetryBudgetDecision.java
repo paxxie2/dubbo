@@ -22,10 +22,12 @@ package org.apache.dubbo.rpc.cluster.support.budget;
 public final class RetryBudgetDecision {
 
     public enum Outcome {
+        FIRST_ATTEMPT,
         ALLOWED,
         SUPPRESSED_BUDGET_EXHAUSTED,
         BYPASSED_UNCONFIGURED,
-        SKIPPED_BIZ_EXCEPTION
+        SKIPPED_BIZ_EXCEPTION,
+        TIMEOUT_UNKNOWN_OUTCOME
     }
 
     private final String serviceKey;

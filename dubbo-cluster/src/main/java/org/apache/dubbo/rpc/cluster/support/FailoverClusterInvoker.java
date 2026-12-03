@@ -71,10 +71,8 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
         String serviceKey = resolveServiceKey(consumerUrl);
         String requestId = resolveRequestId(invocation);
         RetryBudgetManager budgetManager = RetryBudgetManager.fromUrl(consumerUrl);
-        RetryBudgetRule budgetRule = budgetManager.resolveRule(consumerUrl, serviceKey, methodName);
-        boolean budgetEnabled = budgetRule.isEnabled();
-        long assignedWindowId =
-                budgetEnabled ? budgetManager.recordFirstAttempt(serviceKey, methodName, budgetRule) : -1L;
+        RetryBudgetRule currentRule = budgetManager.resolveRule(consumerUrl, serviceKey, methodName);
+        budgetManager.recordFirstAttempt(serviceKey, methodName, currentRule, requestId);
         // retry loop.
         RpcException le = null; // last exception.
         RetryBudgetDecision suppressedDecision = null;
@@ -85,9 +83,11 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             // Reselect before retry to avoid a change of candidate `invokers`.
             // NOTE: if `invokers` changed, then `invoked` also lose accuracy.
             if (i > 0) {
-                if (budgetEnabled) {
-                    RetryBudgetDecision decision = budgetManager.tryAcquireRetry(
-                            consumerUrl, serviceKey, methodName, assignedWindowId, requestId, i, le);
+                URL latestConsumerUrl = getUrl();
+                currentRule = budgetManager.resolveRule(latestConsumerUrl, serviceKey, methodName);
+                if (currentRule.isEnabled() || budgetManager.hasDecisionListeners()) {
+                    RetryBudgetDecision decision =
+                            budgetManager.tryAcquireRetry(latestConsumerUrl, serviceKey, methodName, requestId, i, le);
                     if (!decision.isAllowed()) {
                         suppressedDecision = decision;
                         if (logger.isDebugEnabled()) {
@@ -108,13 +108,14 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             boolean success = false;
             try {
                 Result result = invokeWithContext(invoker, invocation);
-                if (budgetEnabled && result != null && result.hasException()) {
+                if ((currentRule.isEnabled() || budgetManager.hasDecisionListeners())
+                        && result != null
+                        && result.hasException()) {
                     Throwable ex = result.getException();
                     RpcException bizEx = ex instanceof RpcException
                             ? (RpcException) ex
                             : new RpcException(RpcException.BIZ_EXCEPTION, ex.getMessage(), ex);
-                    budgetManager.recordBizException(
-                            serviceKey, methodName, assignedWindowId, requestId, i, bizEx, budgetRule);
+                    budgetManager.recordBizException(serviceKey, methodName, requestId, i, bizEx, currentRule);
                 }
                 if (le != null && logger.isWarnEnabled()) {
                     logger.warn(
@@ -138,14 +139,13 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 return result;
             } catch (RpcException e) {
                 if (e.isBiz()) { // biz exception.
-                    if (budgetEnabled) {
-                        budgetManager.recordBizException(
-                                serviceKey, methodName, assignedWindowId, requestId, i, e, budgetRule);
+                    if (currentRule.isEnabled() || budgetManager.hasDecisionListeners()) {
+                        budgetManager.recordBizException(serviceKey, methodName, requestId, i, e, currentRule);
                     }
                     throw e;
                 }
-                if (budgetEnabled && e.isTimeout()) {
-                    budgetManager.recordTimeoutUnknownOutcome(serviceKey, methodName, budgetRule);
+                if (e.isTimeout() && (currentRule.isEnabled() || budgetManager.hasDecisionListeners())) {
+                    budgetManager.recordTimeoutUnknownOutcome(serviceKey, methodName, requestId, i, e, currentRule);
                 }
                 le = e;
             } catch (Throwable e) {
@@ -156,9 +156,20 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 }
             }
         }
-        String budgetSuffix = suppressedDecision != null
-                ? ". Retry suppressed by method retry budget: " + suppressedDecision.getReason()
-                : "";
+        if (suppressedDecision != null) {
+            throw new RpcException(
+                    le.getCode(),
+                    "Failed to invoke the method "
+                            + methodName + " in the service " + getInterface().getName()
+                            + ". Tried " + actualAttempts + " times of the providers " + providers
+                            + " (" + providers.size() + "/" + copyInvokers.size()
+                            + ") from the registry " + directory.getUrl().getAddress()
+                            + " on the consumer " + NetUtils.getLocalHost() + " using the dubbo version "
+                            + Version.getVersion()
+                            + ". Retry suppressed by method retry budget: " + suppressedDecision.getReason()
+                            + ". Last error is: " + le.getMessage(),
+                    le.getCause());
+        }
         throw new RpcException(
                 le.getCode(),
                 "Failed to invoke the method "
@@ -167,7 +178,7 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                         + " (" + providers.size() + "/" + copyInvokers.size()
                         + ") from the registry " + directory.getUrl().getAddress()
                         + " on the consumer " + NetUtils.getLocalHost() + " using the dubbo version "
-                        + Version.getVersion() + budgetSuffix + ". Last error is: "
+                        + Version.getVersion() + ". Last error is: "
                         + le.getMessage(),
                 le.getCause() != null ? le.getCause() : le);
     }

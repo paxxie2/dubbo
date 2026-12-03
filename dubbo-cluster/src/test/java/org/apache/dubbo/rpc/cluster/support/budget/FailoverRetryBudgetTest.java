@@ -52,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import static org.apache.dubbo.rpc.cluster.Constants.RETRY_BUDGET_REQUEST_ID_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -143,16 +144,36 @@ class FailoverRetryBudgetTest {
         assertEquals(1000L, afterHealthyWindow.getCurrentWindowFirstAttempts());
         assertEquals(0L, afterHealthyWindow.getCurrentWindowRetriesUsed());
 
-        // Trigger window 2 with a single sporadic failure on p1 -> must retry and succeed on p2
+        // Trigger window 2 with a deterministic sporadic failure on whichever provider is selected first
+        // so failover MUST actually execute 1 retry and succeed on the second provider.
+        AtomicInteger sporadicAttempts = new AtomicInteger();
+        RecordingProviderInvoker detP1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    if ("recover-sporadic-fail".equals(inv.getAttachment(RETRY_BUDGET_REQUEST_ID_KEY))
+                            && sporadicAttempts.getAndIncrement() == 0) {
+                        throw new RpcException(RpcException.NETWORK_EXCEPTION, "transient first-attempt error");
+                    }
+                    return AsyncRpcResult.newDefaultAsyncResult("ok-p1", inv);
+                });
+        RecordingProviderInvoker detP2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    if ("recover-sporadic-fail".equals(inv.getAttachment(RETRY_BUDGET_REQUEST_ID_KEY))
+                            && sporadicAttempts.getAndIncrement() == 0) {
+                        throw new RpcException(RpcException.NETWORK_EXCEPTION, "transient first-attempt error");
+                    }
+                    return AsyncRpcResult.newDefaultAsyncResult("ok-p2", inv);
+                });
+        FailoverClusterInvoker<DemoService> detRecoveryInvoker = new FailoverClusterInvoker<>(
+                new MutableConsumerUrlDirectory<>(consumerUrl, Arrays.asList(detP1, detP2)));
         RpcInvocation sporadic = newInvocation("slowMethod", "recover-sporadic-fail");
-        Result recovered = recoveryInvoker.invoke(sporadic);
+        Result recovered = detRecoveryInvoker.invoke(sporadic);
         assertNotNull(recovered);
+        assertEquals(2, sporadicAttempts.get(), "Recovery must execute 1 failed first attempt + 1 successful retry");
         MethodRetryBudgetSnapshot afterRecovery = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
         assertNotNull(afterRecovery);
         assertEquals(2L, afterRecovery.getCurrentWindowId());
         assertEquals(1L, afterRecovery.getCurrentWindowFirstAttempts());
-        // Either p2 handled first attempt (0 retries) or p1 failed and retried once to p2 (1 retry)
-        assertTrue(afterRecovery.getCurrentWindowRetriesUsed() <= 1L);
+        assertEquals(1L, afterRecovery.getCurrentWindowRetriesUsed());
     }
 
     /**
@@ -422,6 +443,264 @@ class FailoverRetryBudgetTest {
         assertEquals(1000L, snap.getTotalFirstAttempts());
         assertEquals(50L, snap.getTotalRetriesAllowed());
         assertEquals(1050, p1.getTotalReceived() + p2.getTotalReceived());
+    }
+
+    /**
+     * P1-1 regression: late retries from window 0 after rollover must debit window 1 (current window),
+     * never borrowing unused quota from window 0 to allow 100 retries during window 1.
+     */
+    @Test
+    void testLateRetriesAfterWindowRolloverDebitCurrentWindow() throws Exception {
+        URL consumerUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=10&slowMethod.retry.budget.max.retries=2");
+
+        CountDownLatch lateCallsInFlight = new CountDownLatch(2);
+        CountDownLatch releaseLateCalls = new CountDownLatch(1);
+        Function<Invocation, Result> handler = inv -> {
+            String reqId = inv.getAttachment(RETRY_BUDGET_REQUEST_ID_KEY);
+            if (reqId != null && reqId.startsWith("w0-late-")) {
+                lateCallsInFlight.countDown();
+                try {
+                    releaseLateCalls.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new RpcException(RpcException.NETWORK_EXCEPTION, "late w0 fail");
+            }
+            if (reqId != null && reqId.startsWith("w1-fail-")) {
+                throw new RpcException(RpcException.NETWORK_EXCEPTION, "w1 fail");
+            }
+            return AsyncRpcResult.newDefaultAsyncResult("ok", inv);
+        };
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), handler);
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), handler);
+        FailoverClusterInvoker<DemoService> clusterInvoker =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(consumerUrl, Arrays.asList(p1, p2)));
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        Future<?> late1 = pool.submit(() -> assertThrows(
+                RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "w0-late-1"))));
+        Future<?> late2 = pool.submit(() -> assertThrows(
+                RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "w0-late-2"))));
+        assertTrue(lateCallsInFlight.await(5, TimeUnit.SECONDS));
+
+        // Complete window 0 (8 more first attempts) and roll into window 1 (1 first attempt)
+        for (int i = 0; i < 8; i++) {
+            assertEquals(
+                    "ok",
+                    clusterInvoker
+                            .invoke(newInvocation("slowMethod", "w0-ok-" + i))
+                            .getValue());
+        }
+        assertEquals(
+                "ok",
+                clusterInvoker.invoke(newInvocation("slowMethod", "w1-ok-0")).getValue());
+        assertEquals(1L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowId());
+
+        // Release late window-0 calls -> their retries debit window 1 (exhausting window 1's cap of 2)
+        releaseLateCalls.countDown();
+        late1.get(10, TimeUnit.SECONDS);
+        late2.get(10, TimeUnit.SECONDS);
+        pool.shutdownNow();
+
+        // Further window-1 failures MUST be suppressed (total retries in window 1 strictly == 2, never 4)
+        for (int i = 0; i < 4; i++) {
+            final String id = "w1-fail-" + i;
+            assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", id)));
+        }
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertEquals(1L, snap.getCurrentWindowId());
+        assertEquals(2L, snap.getCurrentWindowRetriesUsed());
+        assertEquals(2L, snap.getTotalRetriesAllowed());
+    }
+
+    /**
+     * P1-2 regression: URL-based disable -> calls -> re-enable with the same parameters
+     * must start with fresh quota rather than retaining exhausted quota.
+     */
+    @Test
+    void testUrlDisableAndReEnableResetsExhaustedQuota() {
+        URL enabledUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=100&slowMethod.retry.budget.max.retries=2");
+        URL disabledUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.enabled=false");
+
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                });
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                });
+        MutableConsumerUrlDirectory<DemoService> dir =
+                new MutableConsumerUrlDirectory<>(enabledUrl, Arrays.asList(p1, p2));
+        FailoverClusterInvoker<DemoService> clusterInvoker = new FailoverClusterInvoker<>(dir);
+
+        // Exhaust quota (maxRetries=2)
+        for (int i = 0; i < 4; i++) {
+            final String id = "pre-" + i;
+            assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", id)));
+        }
+        assertEquals(2L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+
+        // Disable via URL and make a call
+        dir.setEffectiveConsumerUrl(disabledUrl);
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "disabled-1")));
+
+        // Re-enable with the exact same parameters -> must get fresh quota of 2 retries
+        dir.setEffectiveConsumerUrl(enabledUrl);
+        int beforeReEnable = p1.getTotalReceived() + p2.getTotalReceived();
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "re-enabled-1")));
+        int afterReEnable = p1.getTotalReceived() + p2.getTotalReceived();
+        assertEquals(2, afterReEnable - beforeReEnable, "First call after re-enable must be allowed to retry");
+        assertEquals(1L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+    }
+
+    /**
+     * P1-3 regression: an in-flight call started under an old URL must not revert an online rule change.
+     */
+    @Test
+    void testInFlightCallDoesNotRevertOnlineRuleChange() throws Exception {
+        URL looseUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=100&slowMethod.retry.budget.max.retries=50");
+        URL tightUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=100&slowMethod.retry.budget.max.retries=1");
+
+        CountDownLatch inFlightStarted = new CountDownLatch(1);
+        CountDownLatch releaseInFlight = new CountDownLatch(1);
+        Function<Invocation, Result> handler = inv -> {
+            if ("inflight-old".equals(inv.getAttachment(RETRY_BUDGET_REQUEST_ID_KEY))) {
+                inFlightStarted.countDown();
+                try {
+                    releaseInFlight.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            throw new RpcException(RpcException.NETWORK_EXCEPTION, "fail");
+        };
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), handler);
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), handler);
+        MutableConsumerUrlDirectory<DemoService> dir =
+                new MutableConsumerUrlDirectory<>(looseUrl, Arrays.asList(p1, p2));
+        FailoverClusterInvoker<DemoService> clusterInvoker = new FailoverClusterInvoker<>(dir);
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        Future<?> oldCall = pool.submit(() -> assertThrows(
+                RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "inflight-old"))));
+        assertTrue(inFlightStarted.await(5, TimeUnit.SECONDS));
+
+        // Tighten rule online to maxRetries=1 and consume that 1 retry with a new call
+        dir.setEffectiveConsumerUrl(tightUrl);
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "tight-1")));
+        assertEquals(1L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+
+        // Release old in-flight call -> its retry must see tightUrl (suppressed), NOT revert rule to looseUrl!
+        releaseInFlight.countDown();
+        oldCall.get(10, TimeUnit.SECONDS);
+        pool.shutdownNow();
+
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertEquals(1, snap.getActiveRule().getMaxRetries());
+        assertEquals(1L, snap.getCurrentWindowRetriesUsed());
+
+        // Next call under tightUrl must still be suppressed (no second allocation!)
+        RpcException next =
+                assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "tight-2")));
+        assertTrue(next.getMessage().contains("Retry suppressed by method retry budget"));
+        assertEquals(1L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+    }
+
+    /**
+     * P1-4 & P1-5 regressions:
+     * 1) Suppressed RpcException with null cause preserves getCause() == null.
+     * 2) A throwing decision listener must never replace BIZ_EXCEPTION or cause extra retries.
+     */
+    @Test
+    void testSuppressionPreservesNullCauseAndThrowingListenerDoesNotAlterOutcome() {
+        URL consumerUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=2&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=100&slowMethod.retry.budget.max.retries=0");
+
+        budgetManager.addDecisionListener(decision -> {
+            throw new IllegalStateException("listener boom");
+        });
+
+        RecordingProviderInvoker netFailP1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                });
+        FailoverClusterInvoker<DemoService> netInvoker = new FailoverClusterInvoker<>(
+                new MutableConsumerUrlDirectory<>(consumerUrl, Collections.singletonList(netFailP1)));
+        RpcException suppressed =
+                assertThrows(RpcException.class, () -> netInvoker.invoke(newInvocation("slowMethod", "cause-null-1")));
+        assertEquals(RpcException.NETWORK_EXCEPTION, suppressed.getCode());
+        assertNull(suppressed.getCause(), "Suppression must preserve null cause verbatim");
+        assertEquals(1, netFailP1.getTotalReceived());
+
+        // Exceptional Result business-exception path with throwing listener: must NOT retry
+        RecordingProviderInvoker bizP1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.BIZ_EXCEPTION, "biz-fail");
+                });
+        FailoverClusterInvoker<DemoService> bizInvoker = new FailoverClusterInvoker<>(
+                new MutableConsumerUrlDirectory<>(consumerUrl, Collections.singletonList(bizP1)));
+        Result bizRes = bizInvoker.invoke(newInvocation("slowMethod", "biz-listener-1"));
+        assertTrue(bizRes.hasException());
+        assertEquals(RpcException.BIZ_EXCEPTION, ((RpcException) bizRes.getException()).getCode());
+        assertEquals(1, bizP1.getTotalReceived(), "Throwing listener must not trigger extra provider calls");
+    }
+
+    /**
+     * P1-6 regression: consumer-side decision listener alone can reconstruct every first attempt,
+     * unconfigured retry bypass, allowed/suppressed retry, and final-attempt timeout by requestId.
+     */
+    @Test
+    void testConsumerDiagnosticsReconstructAllAttemptsByRequestId() {
+        URL unconfiguredUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false");
+
+        List<RetryBudgetDecision> recorded = Collections.synchronizedList(new ArrayList<>());
+        budgetManager.addDecisionListener(recorded::add);
+
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.TIMEOUT_EXCEPTION, "read timeout");
+                });
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.TIMEOUT_EXCEPTION, "read timeout");
+                });
+        FailoverClusterInvoker<DemoService> clusterInvoker =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(unconfiguredUrl, Arrays.asList(p1, p2)));
+
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "diag-req-1")));
+
+        long firstAttempts = recorded.stream()
+                .filter(d -> "diag-req-1".equals(d.getRequestId())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.FIRST_ATTEMPT)
+                .count();
+        long bypassedRetries = recorded.stream()
+                .filter(d -> "diag-req-1".equals(d.getRequestId())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.BYPASSED_UNCONFIGURED)
+                .count();
+        long timedOutAttempts = recorded.stream()
+                .filter(d -> "diag-req-1".equals(d.getRequestId())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.TIMEOUT_UNKNOWN_OUTCOME)
+                .count();
+        assertEquals(1L, firstAttempts);
+        assertEquals(1L, bypassedRetries);
+        assertEquals(2L, timedOutAttempts, "Both first attempt and final retry timeout must be recorded by requestId");
     }
 
     private RunMetrics runWorkload(URL baseUrl, boolean enableBudget, int slowBatchSize, int healthyBatchSize)

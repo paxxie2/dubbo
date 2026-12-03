@@ -17,6 +17,8 @@
 package org.apache.dubbo.rpc.cluster.support.budget;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.logger.Logger;
+import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
@@ -34,6 +36,8 @@ import java.util.function.Consumer;
  * Registered on {@link ApplicationModel} via {@code ClusterScopeModelInitializer}.
  */
 public class RetryBudgetManager {
+
+    private static final Logger logger = LoggerFactory.getLogger(RetryBudgetManager.class);
 
     private final ConcurrentHashMap<String, MethodRetryBudget> budgets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RetryBudgetRule> dynamicRules = new ConcurrentHashMap<>();
@@ -53,6 +57,10 @@ public class RetryBudgetManager {
         String svc = StringUtils.isEmpty(serviceKey) ? "" : serviceKey;
         String method = StringUtils.isEmpty(methodName) ? "" : methodName;
         return svc + "#" + method;
+    }
+
+    public boolean hasDecisionListeners() {
+        return !decisionListeners.isEmpty();
     }
 
     /**
@@ -92,26 +100,85 @@ public class RetryBudgetManager {
         return RetryBudgetRule.fromUrl(consumerUrl, methodName);
     }
 
-    public long recordFirstAttempt(String serviceKey, String methodName, RetryBudgetRule rule) {
+    /**
+     * Record a first attempt (attempt 0).
+     * When the rule is disabled, still syncs any existing tracked budget so URL-based disable/re-enable
+     * starts with fresh quota, and emits a FIRST_ATTEMPT diagnostic event if listeners are attached.
+     */
+    public void recordFirstAttempt(String serviceKey, String methodName, RetryBudgetRule rule, String requestId) {
+        String key = buildKey(serviceKey, methodName);
         if (rule == null || !rule.isEnabled()) {
-            return -1L;
+            MethodRetryBudget existing = budgets.get(key);
+            if (existing != null) {
+                existing.updateRule(RetryBudgetRule.disabled());
+            }
+            if (!decisionListeners.isEmpty()) {
+                RetryBudgetDecision decision = new RetryBudgetDecision(
+                        serviceKey,
+                        methodName,
+                        requestId,
+                        0,
+                        RetryBudgetDecision.Outcome.FIRST_ATTEMPT,
+                        0L,
+                        0L,
+                        0L,
+                        0,
+                        0,
+                        -1,
+                        false,
+                        "First attempt recorded (retry budget disabled/unconfigured) for method " + methodName,
+                        System.currentTimeMillis());
+                notifyListeners(decision);
+            }
+            return;
         }
         MethodRetryBudget budget = getOrCreateBudget(serviceKey, methodName, rule);
-        return budget.recordFirstAttempt(rule);
+        RetryBudgetDecision decision = budget.recordFirstAttempt(rule, requestId);
+        notifyListeners(decision);
     }
 
+    /**
+     * Evaluate a retry attempt against the latest effective consumer URL rule.
+     */
     public RetryBudgetDecision tryAcquireRetry(
-            URL consumerUrl,
+            URL latestConsumerUrl,
             String serviceKey,
             String methodName,
-            long assignedWindowId,
             String requestId,
             int attemptIndex,
             RpcException lastException) {
-        RetryBudgetRule currentRule = resolveRule(consumerUrl, serviceKey, methodName);
+        RetryBudgetRule currentRule = resolveRule(latestConsumerUrl, serviceKey, methodName);
+        String key = buildKey(serviceKey, methodName);
+        if (!currentRule.isEnabled()) {
+            MethodRetryBudget existing = budgets.get(key);
+            if (existing != null) {
+                RetryBudgetDecision decision =
+                        existing.tryAcquireRetry(currentRule, requestId, attemptIndex, lastException);
+                notifyListeners(decision);
+                return decision;
+            }
+            int exCode = lastException != null ? lastException.getCode() : -1;
+            boolean timedOut = lastException != null && lastException.isTimeout();
+            RetryBudgetDecision decision = new RetryBudgetDecision(
+                    serviceKey,
+                    methodName,
+                    requestId,
+                    attemptIndex,
+                    RetryBudgetDecision.Outcome.BYPASSED_UNCONFIGURED,
+                    0L,
+                    0L,
+                    0L,
+                    0,
+                    0,
+                    exCode,
+                    timedOut,
+                    "Retry budget disabled/unconfigured for method " + methodName,
+                    System.currentTimeMillis());
+            notifyListeners(decision);
+            return decision;
+        }
         MethodRetryBudget budget = getOrCreateBudget(serviceKey, methodName, currentRule);
-        RetryBudgetDecision decision =
-                budget.tryAcquireRetry(currentRule, assignedWindowId, requestId, attemptIndex, lastException);
+        RetryBudgetDecision decision = budget.tryAcquireRetry(currentRule, requestId, attemptIndex, lastException);
         notifyListeners(decision);
         return decision;
     }
@@ -119,21 +186,73 @@ public class RetryBudgetManager {
     public RetryBudgetDecision recordBizException(
             String serviceKey,
             String methodName,
-            long assignedWindowId,
             String requestId,
             int attemptIndex,
             RpcException bizException,
             RetryBudgetRule rule) {
+        if (rule == null || !rule.isEnabled()) {
+            if (decisionListeners.isEmpty()) {
+                return null;
+            }
+            int exCode = bizException != null ? bizException.getCode() : RpcException.BIZ_EXCEPTION;
+            RetryBudgetDecision decision = new RetryBudgetDecision(
+                    serviceKey,
+                    methodName,
+                    requestId,
+                    attemptIndex,
+                    RetryBudgetDecision.Outcome.SKIPPED_BIZ_EXCEPTION,
+                    0L,
+                    0L,
+                    0L,
+                    0,
+                    0,
+                    exCode,
+                    false,
+                    "Business exception skipped retry without consuming budget for method " + methodName,
+                    System.currentTimeMillis());
+            notifyListeners(decision);
+            return decision;
+        }
         MethodRetryBudget budget = getOrCreateBudget(serviceKey, methodName, rule);
-        RetryBudgetDecision decision =
-                budget.recordBizException(assignedWindowId, requestId, attemptIndex, bizException);
+        RetryBudgetDecision decision = budget.recordBizException(requestId, attemptIndex, bizException);
         notifyListeners(decision);
         return decision;
     }
 
-    public void recordTimeoutUnknownOutcome(String serviceKey, String methodName, RetryBudgetRule rule) {
+    public void recordTimeoutUnknownOutcome(
+            String serviceKey,
+            String methodName,
+            String requestId,
+            int attemptIndex,
+            RpcException timeoutException,
+            RetryBudgetRule rule) {
+        if (rule == null || !rule.isEnabled()) {
+            if (decisionListeners.isEmpty()) {
+                return;
+            }
+            int exCode = timeoutException != null ? timeoutException.getCode() : RpcException.TIMEOUT_EXCEPTION;
+            RetryBudgetDecision decision = new RetryBudgetDecision(
+                    serviceKey,
+                    methodName,
+                    requestId,
+                    attemptIndex,
+                    RetryBudgetDecision.Outcome.TIMEOUT_UNKNOWN_OUTCOME,
+                    0L,
+                    0L,
+                    0L,
+                    0,
+                    0,
+                    exCode,
+                    true,
+                    "Attempt " + attemptIndex + " timed out after dispatch (outcome unknown on provider)"
+                            + " for method " + methodName,
+                    System.currentTimeMillis());
+            notifyListeners(decision);
+            return;
+        }
         MethodRetryBudget budget = getOrCreateBudget(serviceKey, methodName, rule);
-        budget.recordTimeoutUnknownOutcome();
+        RetryBudgetDecision decision = budget.recordTimeoutUnknownOutcome(requestId, attemptIndex, timeoutException);
+        notifyListeners(decision);
     }
 
     public MethodRetryBudgetSnapshot getSnapshot(String serviceKey, String methodName) {
@@ -173,8 +292,15 @@ public class RetryBudgetManager {
     }
 
     private void notifyListeners(RetryBudgetDecision decision) {
+        if (decision == null || decisionListeners.isEmpty()) {
+            return;
+        }
         for (Consumer<RetryBudgetDecision> listener : decisionListeners) {
-            listener.accept(decision);
+            try {
+                listener.accept(decision);
+            } catch (Throwable t) {
+                logger.warn("Retry budget decision listener threw an exception; ignoring to preserve RPC semantics", t);
+            }
         }
     }
 }
