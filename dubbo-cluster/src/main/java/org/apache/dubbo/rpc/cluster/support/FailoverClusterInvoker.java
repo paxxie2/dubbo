@@ -31,7 +31,6 @@ import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
 import org.apache.dubbo.rpc.cluster.support.budget.RetryBudgetDecision;
 import org.apache.dubbo.rpc.cluster.support.budget.RetryBudgetManager;
-import org.apache.dubbo.rpc.cluster.support.budget.RetryBudgetRule;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.ArrayList;
@@ -71,8 +70,7 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
         String serviceKey = resolveServiceKey(consumerUrl);
         String requestId = resolveRequestId(invocation);
         RetryBudgetManager budgetManager = RetryBudgetManager.fromUrl(consumerUrl);
-        RetryBudgetRule currentRule = budgetManager.resolveRule(consumerUrl, serviceKey, methodName);
-        budgetManager.recordFirstAttempt(serviceKey, methodName, currentRule, requestId);
+        budgetManager.recordFirstAttempt(this::getUrl, serviceKey, methodName, requestId);
         // retry loop.
         RpcException le = null; // last exception.
         RetryBudgetDecision suppressedDecision = null;
@@ -83,18 +81,14 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             // Reselect before retry to avoid a change of candidate `invokers`.
             // NOTE: if `invokers` changed, then `invoked` also lose accuracy.
             if (i > 0) {
-                URL latestConsumerUrl = getUrl();
-                currentRule = budgetManager.resolveRule(latestConsumerUrl, serviceKey, methodName);
-                if (currentRule.isEnabled() || budgetManager.hasDecisionListeners()) {
-                    RetryBudgetDecision decision =
-                            budgetManager.tryAcquireRetry(latestConsumerUrl, serviceKey, methodName, requestId, i, le);
-                    if (!decision.isAllowed()) {
-                        suppressedDecision = decision;
-                        if (logger.isDebugEnabled()) {
-                            logger.debug(decision.getReason());
-                        }
-                        break;
+                RetryBudgetDecision decision =
+                        budgetManager.tryAcquireRetry(this::getUrl, serviceKey, methodName, requestId, i, le);
+                if (!decision.isAllowed()) {
+                    suppressedDecision = decision;
+                    if (logger.isDebugEnabled()) {
+                        logger.debug(decision.getReason());
                     }
+                    break;
                 }
                 checkWhetherDestroyed();
                 copyInvokers = list(invocation);
@@ -108,14 +102,12 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             boolean success = false;
             try {
                 Result result = invokeWithContext(invoker, invocation);
-                if ((currentRule.isEnabled() || budgetManager.hasDecisionListeners())
-                        && result != null
-                        && result.hasException()) {
+                if (result != null && result.hasException()) {
                     Throwable ex = result.getException();
                     RpcException bizEx = ex instanceof RpcException
                             ? (RpcException) ex
                             : new RpcException(RpcException.BIZ_EXCEPTION, ex.getMessage(), ex);
-                    budgetManager.recordBizException(serviceKey, methodName, requestId, i, bizEx, currentRule);
+                    budgetManager.recordBizException(serviceKey, methodName, requestId, i, bizEx);
                 }
                 if (le != null && logger.isWarnEnabled()) {
                     logger.warn(
@@ -139,13 +131,11 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 return result;
             } catch (RpcException e) {
                 if (e.isBiz()) { // biz exception.
-                    if (currentRule.isEnabled() || budgetManager.hasDecisionListeners()) {
-                        budgetManager.recordBizException(serviceKey, methodName, requestId, i, e, currentRule);
-                    }
+                    budgetManager.recordBizException(serviceKey, methodName, requestId, i, e);
                     throw e;
                 }
-                if (e.isTimeout() && (currentRule.isEnabled() || budgetManager.hasDecisionListeners())) {
-                    budgetManager.recordTimeoutUnknownOutcome(serviceKey, methodName, requestId, i, e, currentRule);
+                if (e.isTimeout()) {
+                    budgetManager.recordTimeoutUnknownOutcome(serviceKey, methodName, requestId, i, e);
                 }
                 le = e;
             } catch (Throwable e) {
@@ -157,18 +147,7 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
             }
         }
         if (suppressedDecision != null) {
-            throw new RpcException(
-                    le.getCode(),
-                    "Failed to invoke the method "
-                            + methodName + " in the service " + getInterface().getName()
-                            + ". Tried " + actualAttempts + " times of the providers " + providers
-                            + " (" + providers.size() + "/" + copyInvokers.size()
-                            + ") from the registry " + directory.getUrl().getAddress()
-                            + " on the consumer " + NetUtils.getLocalHost() + " using the dubbo version "
-                            + Version.getVersion()
-                            + ". Retry suppressed by method retry budget: " + suppressedDecision.getReason()
-                            + ". Last error is: " + le.getMessage(),
-                    le.getCause());
+            throw le;
         }
         throw new RpcException(
                 le.getCode(),

@@ -21,11 +21,13 @@ import org.apache.dubbo.rpc.RpcException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.function.Supplier;
 
 /**
  * Thread-safe, per-method shared retry budget tracker within a single consumer process.
  * Enforces discrete complete windows of {@code windowSize} first attempts with at most
  * {@code maxRetries} retries admitted in the current window and strictly zero carryover across windows.
+ * Rule resolution executes inside the tracker lock so concurrent callers cannot race and revert online updates.
  */
 public final class MethodRetryBudget {
 
@@ -57,7 +59,7 @@ public final class MethodRetryBudget {
 
     /**
      * Apply an online rule update immediately. Resets current window occupancy cleanly
-     * when the rule parameters change so stale consumption never leaks into the new rule.
+     * only when the effective rule actually changes.
      */
     public void updateRule(RetryBudgetRule newRule) {
         RetryBudgetRule resolved = newRule == null ? RetryBudgetRule.disabled() : newRule;
@@ -68,11 +70,14 @@ public final class MethodRetryBudget {
 
     /**
      * Record a first attempt (attempt 0). First attempts are never blocked by retry budget.
+     * Rule resolution happens atomically inside the lock.
      */
-    public RetryBudgetDecision recordFirstAttempt(RetryBudgetRule effectiveRule, String requestId) {
+    public RetryBudgetDecision recordFirstAttempt(Supplier<RetryBudgetRule> ruleSupplier, String requestId) {
         long now = System.currentTimeMillis();
         synchronized (lock) {
-            applyRuleLocked(effectiveRule == null ? RetryBudgetRule.disabled() : effectiveRule);
+            RetryBudgetRule resolved = resolveRuleLocked(ruleSupplier);
+            applyRuleLocked(resolved);
+            totalFirstAttempts++;
             if (!activeRule.isEnabled()) {
                 return new RetryBudgetDecision(
                         serviceKey,
@@ -81,8 +86,8 @@ public final class MethodRetryBudget {
                         0,
                         RetryBudgetDecision.Outcome.FIRST_ATTEMPT,
                         currentWindowId,
-                        currentWindowFirstAttempts,
-                        currentWindowRetriesUsed,
+                        0L,
+                        0L,
                         0,
                         0,
                         -1,
@@ -97,7 +102,6 @@ public final class MethodRetryBudget {
                 currentWindowRetriesSuppressed = 0L;
             }
             currentWindowFirstAttempts++;
-            totalFirstAttempts++;
             return new RetryBudgetDecision(
                     serviceKey,
                     methodName,
@@ -120,17 +124,19 @@ public final class MethodRetryBudget {
 
     /**
      * Evaluate and atomically consume a retry slot from the window current at retry time.
-     * Never borrows unused quota from any previous window.
+     * Rule resolution happens atomically inside the lock.
      */
     public RetryBudgetDecision tryAcquireRetry(
-            RetryBudgetRule effectiveRule, String requestId, int attemptIndex, RpcException lastException) {
+            Supplier<RetryBudgetRule> ruleSupplier, String requestId, int attemptIndex, RpcException lastException) {
         int exCode = lastException != null ? lastException.getCode() : -1;
         boolean timedOut = lastException != null && lastException.isTimeout();
         long now = System.currentTimeMillis();
 
         synchronized (lock) {
-            applyRuleLocked(effectiveRule == null ? RetryBudgetRule.disabled() : effectiveRule);
+            RetryBudgetRule resolved = resolveRuleLocked(ruleSupplier);
+            applyRuleLocked(resolved);
             if (!activeRule.isEnabled()) {
+                totalRetriesAllowed++;
                 RetryBudgetDecision decision = new RetryBudgetDecision(
                         serviceKey,
                         methodName,
@@ -138,8 +144,8 @@ public final class MethodRetryBudget {
                         attemptIndex,
                         RetryBudgetDecision.Outcome.BYPASSED_UNCONFIGURED,
                         currentWindowId,
-                        currentWindowFirstAttempts,
-                        currentWindowRetriesUsed,
+                        0L,
+                        0L,
                         0,
                         0,
                         exCode,
@@ -281,6 +287,11 @@ public final class MethodRetryBudget {
                     totalTimedOutUnknownOutcome,
                     new ArrayList<>(recentDecisions));
         }
+    }
+
+    private RetryBudgetRule resolveRuleLocked(Supplier<RetryBudgetRule> ruleSupplier) {
+        RetryBudgetRule resolved = ruleSupplier != null ? ruleSupplier.get() : null;
+        return resolved == null ? RetryBudgetRule.disabled() : resolved;
     }
 
     private void applyRuleLocked(RetryBudgetRule newRule) {

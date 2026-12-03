@@ -53,6 +53,7 @@ import static org.apache.dubbo.rpc.cluster.Constants.RETRY_BUDGET_REQUEST_ID_KEY
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -248,16 +249,11 @@ class FailoverRetryBudgetTest {
         FailoverClusterInvoker<DemoService> clusterInvoker = new FailoverClusterInvoker<>(directory);
 
         // Exhaust methodA's 50-retry budget
-        int methodASuppressedExceptions = 0;
         for (int i = 0; i < 120; i++) {
             RpcInvocation inv = newInvocation("methodA", "mA-" + i);
             RpcException ex = assertThrows(RpcException.class, () -> clusterInvoker.invoke(inv));
             assertEquals(RpcException.NETWORK_EXCEPTION, ex.getCode());
-            if (ex.getMessage().contains("Retry suppressed by method retry budget")) {
-                methodASuppressedExceptions++;
-            }
         }
-        assertTrue(methodASuppressedExceptions > 0);
         MethodRetryBudgetSnapshot snapA = budgetManager.getSnapshot(SERVICE_KEY, "methodA");
         assertNotNull(snapA);
         assertEquals(50L, snapA.getCurrentWindowRetriesUsed());
@@ -265,12 +261,16 @@ class FailoverRetryBudgetTest {
         assertTrue(snapA.getRecentDecisions().stream()
                 .anyMatch(d -> d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED));
 
-        // Healthy methodB on the same service must be completely unaffected
+        // Healthy methodB on the same service must be completely unaffected and have independent accounting
         for (int i = 0; i < 60; i++) {
             RpcInvocation invB = newInvocation("methodB", "mB-" + i);
             Result res = clusterInvoker.invoke(invB);
             assertEquals("methodB-ok", res.getValue());
         }
+        MethodRetryBudgetSnapshot snapB = budgetManager.getSnapshot(SERVICE_KEY, "methodB");
+        assertNotNull(snapB);
+        assertEquals(60L, snapB.getTotalFirstAttempts());
+        assertEquals(0L, snapB.getTotalRetriesSuppressed());
 
         // Online rule update via dynamic consumer URL refresh (simulating configurator push):
         // tighten methodA budget to maxRetries=10 without restarting consumer
@@ -617,8 +617,12 @@ class FailoverRetryBudgetTest {
         // Next call under tightUrl must still be suppressed (no second allocation!)
         RpcException next =
                 assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "tight-2")));
-        assertTrue(next.getMessage().contains("Retry suppressed by method retry budget"));
-        assertEquals(1L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+        assertEquals(RpcException.NETWORK_EXCEPTION, next.getCode());
+        MethodRetryBudgetSnapshot afterNext = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertEquals(1L, afterNext.getCurrentWindowRetriesUsed());
+        assertTrue(afterNext.getRecentDecisions().stream()
+                .anyMatch(d -> "tight-2".equals(d.getRequestId())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED));
     }
 
     /**
@@ -636,17 +640,22 @@ class FailoverRetryBudgetTest {
             throw new IllegalStateException("listener boom");
         });
 
+        RpcException originalEx = new RpcException(RpcException.NETWORK_EXCEPTION, "down");
         RecordingProviderInvoker netFailP1 =
                 new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
-                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                    throw originalEx;
                 });
         FailoverClusterInvoker<DemoService> netInvoker = new FailoverClusterInvoker<>(
                 new MutableConsumerUrlDirectory<>(consumerUrl, Collections.singletonList(netFailP1)));
         RpcException suppressed =
                 assertThrows(RpcException.class, () -> netInvoker.invoke(newInvocation("slowMethod", "cause-null-1")));
+        assertSame(originalEx, suppressed, "Suppression must rethrow the exact original exception instance");
         assertEquals(RpcException.NETWORK_EXCEPTION, suppressed.getCode());
         assertNull(suppressed.getCause(), "Suppression must preserve null cause verbatim");
         assertEquals(1, netFailP1.getTotalReceived());
+        assertTrue(budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getRecentDecisions().stream()
+                .anyMatch(d -> "cause-null-1".equals(d.getRequestId())
+                        && d.getOutcome() == RetryBudgetDecision.Outcome.SUPPRESSED_BUDGET_EXHAUSTED));
 
         // Exceptional Result business-exception path with throwing listener: must NOT retry
         RecordingProviderInvoker bizP1 =
@@ -701,6 +710,82 @@ class FailoverRetryBudgetTest {
         assertEquals(1L, firstAttempts);
         assertEquals(1L, bypassedRetries);
         assertEquals(2L, timedOutAttempts, "Both first attempt and final retry timeout must be recorded by requestId");
+
+        // Snapshot totals must also be populated for unconfigured methods without requiring a listener
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "slowMethod");
+        assertNotNull(snap);
+        assertEquals(1L, snap.getTotalFirstAttempts());
+        assertEquals(1L, snap.getTotalRetriesAllowed());
+        assertEquals(2L, snap.getTotalTimedOutUnknownOutcome());
+    }
+
+    /**
+     * Regression: removeRule when no override exists (or when URL rule equals active rule)
+     * must NOT replenish exhausted quota.
+     */
+    @Test
+    void testRemoveRuleWithoutOverrideDoesNotReplenishExhaustedQuota() {
+        URL urlRule = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false"
+                + "&slowMethod.retry.budget.window.size=1000&slowMethod.retry.budget.max.retries=2");
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                });
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.NETWORK_EXCEPTION, "down");
+                });
+        FailoverClusterInvoker<DemoService> clusterInvoker =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(urlRule, Arrays.asList(p1, p2)));
+
+        // Exhaust URL quota (maxRetries=2)
+        for (int i = 0; i < 3; i++) {
+            final String id = "rm-" + i;
+            assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", id)));
+        }
+        assertEquals(2L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+
+        // Calling removeRule when no override was installed must be a no-op
+        budgetManager.removeRule(SERVICE_KEY, "slowMethod");
+        int before = p1.getTotalReceived() + p2.getTotalReceived();
+        assertThrows(RpcException.class, () -> clusterInvoker.invoke(newInvocation("slowMethod", "rm-after")));
+        int after = p1.getTotalReceived() + p2.getTotalReceived();
+        assertEquals(1, after - before, "Unchanged URL rule must remain exhausted after no-op removeRule");
+        assertEquals(2L, budgetManager.getSnapshot(SERVICE_KEY, "slowMethod").getCurrentWindowRetriesUsed());
+    }
+
+    /**
+     * Regression: unconfigured method maintains independent snapshot accounting even with no listener installed.
+     */
+    @Test
+    void testUnconfiguredMethodTracksSnapshotWithoutListener() {
+        URL url = URL.valueOf("dubbo://127.0.0.1:20880/" + SERVICE_KEY
+                + "?loadbalance=roundrobin&retries=1&cluster.availablecheck=false");
+        RecordingProviderInvoker p1 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20881/" + SERVICE_KEY), inv -> {
+                    throw new RpcException(RpcException.TIMEOUT_EXCEPTION, "p1 timeout");
+                });
+        RecordingProviderInvoker p2 =
+                new RecordingProviderInvoker(URL.valueOf("dubbo://127.0.0.1:20882/" + SERVICE_KEY), inv -> {
+                    return AsyncRpcResult.newDefaultAsyncResult("ok-p2", inv);
+                });
+        FailoverClusterInvoker<DemoService> clusterInvoker =
+                new FailoverClusterInvoker<>(new MutableConsumerUrlDirectory<>(url, Arrays.asList(p1, p2)));
+
+        for (int i = 0; i < 10; i++) {
+            assertEquals(
+                    "ok-p2",
+                    clusterInvoker
+                            .invoke(newInvocation("methodB", "unconf-" + i))
+                            .getValue());
+        }
+        MethodRetryBudgetSnapshot snap = budgetManager.getSnapshot(SERVICE_KEY, "methodB");
+        assertNotNull(snap);
+        assertEquals(10L, snap.getTotalFirstAttempts());
+        assertTrue(snap.getTotalRetriesAllowed() > 0L);
+        assertEquals(snap.getTotalRetriesAllowed(), snap.getTotalTimedOutUnknownOutcome());
+        assertEquals(0L, snap.getTotalRetriesSuppressed());
     }
 
     private RunMetrics runWorkload(URL baseUrl, boolean enableBudget, int slowBatchSize, int healthyBatchSize)
