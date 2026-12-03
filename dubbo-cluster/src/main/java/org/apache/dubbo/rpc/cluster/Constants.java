@@ -149,4 +149,16 @@ public interface Constants {
     public static final int DefaultRouteConditionSubSetWeight = 100;
     public static final int DefaultRoutePriority = 0;
     public static final double DefaultAffinityRatio = 0;
+
+    String RETRY_BUDGET_ENABLED_KEY = "retry.budget.enabled";
+
+    String RETRY_BUDGET_WINDOW_SIZE_KEY = "retry.budget.window.size";
+
+    String RETRY_BUDGET_MAX_RETRIES_KEY = "retry.budget.max.retries";
+
+    String RETRY_BUDGET_REQUEST_ID_KEY = "retry.budget.request.id";
+
+    int DEFAULT_RETRY_BUDGET_WINDOW_SIZE = 1000;
+
+    int DEFAULT_RETRY_BUDGET_MAX_RETRIES = 50;
 }
